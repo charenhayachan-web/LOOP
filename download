@@ -1,0 +1,7 @@
+Vendor/
+build/
+Payload/
+*.ipa
+*.sha256
+*.xcodeproj
+.DS_Store

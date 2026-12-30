@@ -1,0 +1,48 @@
+name: Build LOOP IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: loop-build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install tools
+        run: |
+          xcodebuild -version
+          command -v xcodegen || brew install xcodegen
+          command -v ninja || brew install ninja
+      - name: Queue logic tests
+        run: swiftc App/QueueLogic.swift Tests/QueueTests.swift -o /tmp/loop-tests && /tmp/loop-tests
+      - name: Build archive libraries
+        run: bash Scripts/build-deps.sh
+      - name: Generate Xcode project
+        run: xcodegen generate
+      - name: Build unsigned app
+        run: |
+          set -eo pipefail
+          xcodebuild -project LOOP.xcodeproj -scheme LOOP -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" ARCHS=arm64 build
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/LOOP.app Payload/
+          ditto -c -k --keepParent Payload LOOP.ipa
+          unzip -t LOOP.ipa
+          shasum -a 256 LOOP.ipa > LOOP.ipa.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LOOP-unsigned-IPA
+          path: |
+            LOOP.ipa
+            LOOP.ipa.sha256
+          retention-days: 7
+          if-no-files-found: error
