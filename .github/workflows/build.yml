@@ -13,8 +13,18 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+
+      - name: Restore folder structure
+        run: |
+          mkdir -p App/Assets.xcassets/AppIcon.appiconset
+          mkdir -p Bridge Scripts Tests
+          mv ExtraViews.swift Importer.swift Info.plist LOOPApp.swift LibraryViews.swift Models.swift PlaybackViews.swift QueueLogic.swift Store.swift App/
+          mv LoopArchive.c LoopArchive.h Bridge/
+          mv build-deps.sh Scripts/
+          mv QueueTests.swift Tests/
+          mv Icon.png App/Assets.xcassets/AppIcon.appiconset/
+          echo '{"info":{"author":"xcode","version":1}}' > App/Assets.xcassets/Contents.json
+          echo '{"images":[{"filename":"Icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > App/Assets.xcassets/AppIcon.appiconset/Contents.json
 
       - name: Install tools
         run: |
@@ -41,12 +51,9 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/LOOP.app Payload/
           ditto -c -k --keepParent Payload LOOP.ipa
           unzip -t LOOP.ipa
-          shasum -a 256 LOOP.ipa > LOOP.ipa.sha256
 
       - uses: actions/upload-artifact@v4
         with:
           name: LOOP-unsigned-IPA
-          path: |
-            LOOP.ipa
-            LOOP.ipa.sha256
+          path: LOOP.ipa
           retention-days: 7
