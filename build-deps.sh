@@ -12,8 +12,11 @@ cmake -S Vendor/src/xz -B Vendor/build-xz "${COMMON[@]}" -DBUILD_SHARED_LIBS=OFF
 cmake --build Vendor/build-xz --parallel 3
 cmake --install Vendor/build-xz
 cmake -S Vendor/src/libarchive -B Vendor/build-archive "${COMMON[@]}" -DBUILD_SHARED_LIBS=OFF  -DCMAKE_TRY_COMPILE_TARGET_TYPE=EXECUTABLE -DHAVE_FUTIMESAT=OFF -DENABLE_TAR=OFF -DENABLE_CPIO=OFF -DENABLE_CAT=OFF -DENABLE_UNZIP=OFF -DENABLE_INSTALL=ON -DENABLE_OPENSSL=OFF -DENABLE_MBEDTLS=OFF -DENABLE_NETTLE=OFF -DENABLE_LIBB2=OFF -DENABLE_LZ4=OFF -DENABLE_ZSTD=OFF -DENABLE_LZO=OFF -DENABLE_LIBXML2=OFF -DENABLE_EXPAT=OFF -DENABLE_PCREPOSIX=OFF -DENABLE_PCRE2POSIX=OFF -DENABLE_ACL=OFF -DENABLE_XATTR=OFF -DENABLE_LZMA=ON -DENABLE_ZLIB=ON -DLIBLZMA_LIBRARY="$PREFIX/lib/liblzma.a" -DLIBLZMA_INCLUDE_DIR="$PREFIX/include"
-cmake --build Vendor/build-archive --parallel 3
-cmake --install Vendor/build-archive
+cmake --build Vendor/build-archive --target archive_static --parallel 3
+mkdir -p "$PREFIX/lib" "$PREFIX/include"
+cp Vendor/build-archive/libarchive/libarchive.a "$PREFIX/lib/"
+cp Vendor/src/libarchive/libarchive/archive.h "$PREFIX/include/"
+cp Vendor/src/libarchive/libarchive/archive_entry.h "$PREFIX/include/"
 test -f "$PREFIX/lib/libarchive.a"
 test -f "$PREFIX/lib/liblzma.a"
 mkdir -p App/Resources
