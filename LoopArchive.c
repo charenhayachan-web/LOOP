@@ -10,6 +10,9 @@
 #include <string.h>
 #include <limits.h>
 #include <locale.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 static int safe_path(const char *name) {
     if (!name || !*name || name[0]=='/' || strchr(name, '\\') || strchr(name, ':')) return 0;
     const char *p=name;
@@ -27,7 +30,7 @@ static int directory(const char *path) {
     struct stat st;
     return errno==EEXIST && lstat(path,&st)==0 && S_ISDIR(st.st_mode) ? 0 : -1;
 }
-int32_t loop_extract(const char *source,const char *destination,int64_t maxBytes,LoopProgress progress,void *context,char *error,int32_t cap) {
+static int32_t loop_extract_impl(const char *source,const char *destination,int64_t maxBytes,LoopProgress progress,void *context,char *error,int32_t cap) {
     struct archive *a=archive_read_new();
     struct archive_entry *e;
     int result=-1, status, count=0, fd=-1;
@@ -82,5 +85,27 @@ fail:
 cleanup:
     if(fd>=0) close(fd);
     archive_read_free(a);
+    return result;
+}
+
+/* libarchive converts entry names using the current C locale. Use UTF-8
+   on this worker thread only, including header reading and cleanup. */
+int32_t loop_extract(const char *source,const char *destination,int64_t maxBytes,LoopProgress progress,void *context,char *error,int32_t cap) {
+    locale_t utf8 = newlocale(LC_CTYPE_MASK, "en_US.UTF-8", (locale_t)0);
+    if (!utf8) utf8 = newlocale(LC_CTYPE_MASK, "UTF-8", (locale_t)0);
+    if (!utf8) utf8 = newlocale(LC_CTYPE_MASK, "C.UTF-8", (locale_t)0);
+    if (!utf8) {
+        snprintf(error, cap, "%s", "UTF-8文字コードの初期化に失敗しました");
+        return -1;
+    }
+    locale_t previous = uselocale(utf8);
+    if (!previous) {
+        freelocale(utf8);
+        snprintf(error, cap, "%s", "UTF-8文字コードの設定に失敗しました");
+        return -1;
+    }
+    int32_t result = loop_extract_impl(source,destination,maxBytes,progress,context,error,cap);
+    uselocale(previous);
+    freelocale(utf8);
     return result;
 }
