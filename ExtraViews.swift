@@ -702,7 +702,7 @@ private enum LOOPDLsiteCoverLoader{
             guard let source=CGImageSourceCreateWithData(data as CFData,nil),
                   let image=CGImageSourceCreateThumbnailAtIndex(source,0,[
                     kCGImageSourceCreateThumbnailFromImageAlways:true,
-                    kCGImageSourceCreateThumbnailMaxPixelSize:360,
+                    kCGImageSourceThumbnailMaxPixelSize:360,
                     kCGImageSourceCreateThumbnailWithTransform:true] as CFDictionary) else{return nil}
             return UIImage(cgImage:image)
         }catch{return nil}
