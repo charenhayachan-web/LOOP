@@ -16,6 +16,7 @@ jobs:
 
       - name: Restore folder structure
         run: |
+          sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
           mkdir -p App/Assets.xcassets/AppIcon.appiconset
           mkdir -p Bridge Scripts Tests
           mv ExtraViews.swift Importer.swift Info.plist LOOPApp.swift LibraryViews.swift Models.swift PlaybackViews.swift QueueLogic.swift Store.swift App/
