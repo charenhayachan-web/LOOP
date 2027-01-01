@@ -41,6 +41,7 @@ import ImageIO
         NotificationCenter.default.addObserver(self,selector:#selector(interruption(_:)),name:AVAudioSession.interruptionNotification,object:nil)
         NotificationCenter.default.addObserver(self,selector:#selector(routeChange(_:)),name:AVAudioSession.routeChangeNotification,object:nil)
         ticker=Timer.scheduledTimer(withTimeInterval:0.4,repeats:true){[weak self]_ in Task{@MainActor in self?.tick()}}
+        repairImportedPaths()
     }
     var current:MediaFile? { guard let i=state.queue.currentIndex else{return nil};return file(state.queue.entries[i].trackID) }
     func file(_ id:UUID)->MediaFile? { state.files.first{$0.id==id} }
@@ -48,6 +49,39 @@ import ImageIO
     func url(_ f:MediaFile)->URL {root.appendingPathComponent(f.workID.uuidString,isDirectory:true).appendingPathComponent(f.path)}
     func cover(_ w:Work)->URL? { w.coverID.flatMap(file).map(url) }
     func cover(for f:MediaFile)->URL? {work(f.workID).flatMap(cover)}
+    private func repairImportedPaths(){
+        guard storageReadable else{return}
+        let snapshots=state.works.compactMap{ w -> (Work,[MediaFile])? in
+            let assets=state.files.filter{$0.workID==w.id}
+            return assets.contains{!fm.fileExists(atPath:url($0).path)} ? (w,assets):nil
+        }
+        guard !snapshots.isEmpty else{return}
+        Task {
+            var changed=false
+            for (w,assets) in snapshots {
+                let folder=root.appendingPathComponent(w.id.uuidString,isDirectory:true)
+                let job=Task.detached(priority:.utility) {
+                    try Importer.repairPaths(folder,files:assets)
+                }
+                guard let result=try? await job.value else{continue}
+                guard !result.paths.isEmpty, let index=state.works.firstIndex(where:{$0.id==w.id}) else{continue}
+                // Do not overwrite paths that the user changed while repair ran.
+                let currentFiles=state.files.filter{$0.workID==w.id}
+                let unchanged=currentFiles.count==assets.count && currentFiles.allSatisfy{ f in
+                    assets.contains{$0.id==f.id && $0.path==f.path && $0.digest==f.digest}
+                }
+                guard unchanged, state.works[index].folders==w.folders else{continue}
+                for i in state.files.indices where state.files[i].workID==w.id {
+                    if let path=result.paths[state.files[i].id],
+                       fm.fileExists(atPath:folder.appendingPathComponent(path).path) {
+                        state.files[i].path=path;changed=true
+                    }
+                }
+                state.works[index].folders=result.folders
+            }
+            if changed{save()}
+        }
+    }
     func bytes(_ id:UUID)->Int64 {state.files.filter{$0.workID==id}.reduce(0){$0+$1.bytes}}
     var totalBytes:Int64{state.files.reduce(0){$0+$1.bytes}}
     func persist() throws {
@@ -85,8 +119,13 @@ import ImageIO
                     let old=state
                     let final=root.appendingPathComponent(r.work.id.uuidString,isDirectory:true)
                     try fm.moveItem(at:r.staging,to:final)
-                    state.works.append(r.work);state.files += r.files
-                    do{try persist()}catch{state=old;try? fm.removeItem(at:final);throw error}
+                    do{
+                        // Confirm paths after the final move before committing metadata
+                        // and before allowing deletion of the user's original archive.
+                        try Importer.verifyStoredFiles(final,files:r.files)
+                        state.works.append(r.work);state.files += r.files
+                        try persist()
+                    }catch{state=old;try? fm.removeItem(at:final);throw error}
                     if r.isArchive {
                         importMessage="登録完了・元ファイルを確認中"
                         let deleted=await Task.detached{Importer.deleteOriginal(r.original,expectedDigest:r.work.sourceDigest)}.value
@@ -141,7 +180,12 @@ import ImageIO
             if let j=state.files.firstIndex(where:{$0.id==f.id}){state.files[j].duration=duration}
             if autoPlay{playing=p.play();if playing{countPlay(f.id)}}
             nowPlaying();save()
-        }catch{alert="再生できません: "+f.name+"\n"+error.localizedDescription;nowPlaying();save()}
+        }catch{
+            let e=error as NSError
+            let exists=fm.fileExists(atPath:url(f).path)
+            alert="再生できません: "+f.name+"\n"+e.localizedDescription+"\n保存ファイル: "+(exists ? "存在する":"見つからない")+"\n"+e.domain+" "+String(e.code)
+            nowPlaying();save()
+        }
     }
     func countPlay(_ id:UUID){if let i=state.files.firstIndex(where:{$0.id==id}){state.files[i].playCount+=1}}
     func toggle(){
@@ -288,9 +332,49 @@ import ImageIO
         do{try fm.removeItem(at:root.appendingPathComponent(wid.uuidString).appendingPathComponent(path));if let i=state.works.firstIndex(where:{$0.id==wid}){state.works[i].folders.removeAll{$0==path || $0.hasPrefix(path+"/")}};save()}catch{alert=error.localizedDescription}
     }
     func deleteWork(_ wid:UUID){
-        deleteFiles(state.files.filter{$0.workID==wid}.map(\.id))
-        guard !state.files.contains(where:{$0.workID==wid})else{return}
-        do{try fm.removeItem(at:root.appendingPathComponent(wid.uuidString));state.works.removeAll{$0.id==wid};save()}catch{alert=error.localizedDescription}
+        guard storageReadable,work(wid) != nil else{return}
+        let folder=root.appendingPathComponent(wid.uuidString,isDirectory:true)
+        let removed=Set(state.files.filter{$0.workID==wid}.map(\.id))
+        let currentRemoved=current?.workID==wid
+        let wasPlaying=playing, oldPosition=elapsed
+        if currentRemoved{player?.stop();player=nil;playing=false}
+        // Delete the exact app-owned work directory, not individual stored paths.
+        // Missing metadata targets must not block deletion of the entire work.
+        do{try fm.removeItem(at:folder)}
+        catch{
+            let e=error as NSError
+            let missing=e.domain==NSCocoaErrorDomain &&
+                (e.code==NSFileNoSuchFileError || e.code==NSFileReadNoSuchFileError) &&
+                !fm.fileExists(atPath:folder.path)
+            if !missing {
+                if currentRemoved{loadCurrent(autoPlay:wasPlaying,position:oldPosition)}
+                alert="作品フォルダを削除できません: "+e.localizedDescription+" ("+e.domain+" "+String(e.code)+")"
+                return
+            }
+        }
+        state.files.removeAll{$0.workID==wid}
+        state.works.removeAll{$0.id==wid}
+        for i in state.works.indices {
+            if let id=state.works[i].coverID,removed.contains(id){state.works[i].coverID=nil}
+        }
+        for i in state.playlists.indices{state.playlists[i].trackIDs.removeAll{removed.contains($0)}}
+        var q=state.queue
+        q.entries.removeAll{removed.contains($0.trackID)}
+        let surviving=Set(q.entries.map(\.id))
+        q.visited.formIntersection(surviving)
+        if q.currentIndex==nil{q.currentID=q.entries.first?.id}
+        state.queue=q
+        state.history=state.history.compactMap{ item in
+            var h=item
+            h.queue.entries.removeAll{removed.contains($0.trackID)}
+            guard !h.queue.entries.isEmpty else{return nil}
+            let remaining=Set(h.queue.entries.map(\.id))
+            h.queue.visited.formIntersection(remaining)
+            if h.queue.currentIndex==nil{h.queue.currentID=h.queue.entries.first?.id;h.position=0}
+            return h
+        }
+        if currentRemoved{loadCurrent(autoPlay:wasPlaying && !state.queue.entries.isEmpty,position:0)}
+        save()
     }
     func addPlaylist(_ name:String,_ ids:[UUID]){guard !name.trimmingCharacters(in:.whitespaces).isEmpty else{return};state.playlists.append(Playlist(title:name,trackIDs:ids.filter{file($0)?.kind == .audio}));save()}
     func appendPlaylist(_ id:UUID,_ ids:[UUID]){if let i=state.playlists.firstIndex(where:{$0.id==id}){state.playlists[i].trackIDs += ids.filter{file($0)?.kind == .audio};save()}}

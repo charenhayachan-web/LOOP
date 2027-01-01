@@ -74,6 +74,78 @@ enum Importer {
             try out.synchronize()
         } else { throw ImportError("特殊ファイルは非対応です") }
     }
+    // Build relative paths from actual directory entries, never by slicing
+    // absolute URL strings (iOS can expose /var and /private/var aliases).
+    struct DiskEntry {
+        let url: URL
+        let path: String
+        let bytes: Int64
+        let isDirectory: Bool
+    }
+    static func scanTree(_ directory:URL,control:ImportControl) throws -> [DiskEntry] {
+        let keys:Set<URLResourceKey>=[.isDirectoryKey,.isRegularFileKey,.fileSizeKey,.isSymbolicLinkKey]
+        var pending:[(url:URL,path:String)]=[(directory,"")]
+        var result:[DiskEntry]=[]
+        while let parent=pending.popLast() {
+            try control.check()
+            for u in try fm.contentsOfDirectory(at:parent.url,includingPropertiesForKeys:Array(keys),options:[]) {
+                try control.check()
+                let name=u.lastPathComponent
+                guard !name.isEmpty, name != ".", name != "..", !name.contains("/") else{throw ImportError("ファイル名が無効です")}
+                let path=parent.path.isEmpty ? name:parent.path+"/"+name
+                let v=try u.resourceValues(forKeys:keys)
+                guard v.isSymbolicLink != true else{throw ImportError("リンクを検出しました")}
+                if v.isDirectory == true {
+                    result.append(DiskEntry(url:u,path:path,bytes:0,isDirectory:true))
+                    pending.append((u,path))
+                } else {
+                    guard v.isRegularFile == true else{throw ImportError("特殊ファイルを検出しました")}
+                    result.append(DiskEntry(url:u,path:path,bytes:Int64(v.fileSize ?? 0),isDirectory:false))
+                }
+            }
+        }
+        return result
+    }
+    static func verifyStoredFiles(_ directory:URL,files:[MediaFile]) throws {
+        for f in files {
+            let u=directory.appendingPathComponent(f.path,isDirectory:false)
+            let v=try u.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
+            guard v.isRegularFile == true, v.isSymbolicLink != true,
+                  Int64(v.fileSize ?? -1)==f.bytes, fm.isReadableFile(atPath:u.path)
+            else{throw ImportError("保存先の確認に失敗しました: "+f.name)}
+        }
+    }
+    // Recover stale path metadata without moving or deleting any content.
+    // Ambiguous byte-identical files are left alone rather than guessed.
+    struct PathRepair {
+        let paths:[UUID:String]
+        let folders:[String]
+    }
+    static func repairPaths(_ directory:URL,files:[MediaFile]) throws -> PathRepair {
+        let control=ImportControl{_,_ in}
+        let entries=try scanTree(directory,control:control)
+        let actual=entries.filter{!$0.isDirectory}
+        let bySize=Dictionary(grouping:actual,by:{ $0.bytes })
+        let existing=Set(actual.map{ $0.path })
+        var reserved=Set(files.filter{existing.contains($0.path)}.map{ $0.path })
+        var cache:[String:String]=[:]
+        var repairs:[UUID:String]=[:]
+        for f in files where !existing.contains(f.path) {
+            var matches:[DiskEntry]=[]
+            for candidate in bySize[f.bytes] ?? [] where !reserved.contains(candidate.path) {
+                let hash:String
+                if let saved=cache[candidate.path]{hash=saved}
+                else{hash=try digest(candidate.url,control:control);cache[candidate.path]=hash}
+                if hash==f.digest{matches.append(candidate)}
+            }
+            let suffix=matches.filter{ f.path.hasSuffix("/"+$0.path) || $0.path.hasSuffix("/"+f.path) }
+            if let found=(matches.count==1 ? matches.first:(suffix.count==1 ? suffix.first:nil)) {
+                repairs[f.id]=found.path
+                reserved.insert(found.path)
+            }
+        }
+        return PathRepair(paths:repairs,folders:entries.filter{$0.isDirectory}.map{$0.path})
+    }
     static func prepare(_ source: URL, root: URL, control: ImportControl) throws -> ImportResult {
         let accessed=source.startAccessingSecurityScopedResource()
         defer {if accessed {source.stopAccessingSecurityScopedResource()}}
@@ -104,17 +176,12 @@ enum Importer {
             }
             try control.check()
             control.update(0.76,"ファイルを照合中")
-            guard let list=fm.enumerator(at:staging,includingPropertiesForKeys:[.isDirectoryKey,.isRegularFileKey,.fileSizeKey,.isSymbolicLinkKey]) else{throw ImportError("一覧を読み取れません")}
+            let entries=try scanTree(staging,control:control)
             var files:[MediaFile]=[]
-            for case let url as URL in list {
+            for entry in entries {
                 try control.check()
-                let path=String(url.path.dropFirst(staging.path.count+1))
-                let v=try url.resourceValues(forKeys:[.isDirectoryKey,.isRegularFileKey,.fileSizeKey,.isSymbolicLinkKey])
-                if v.isDirectory == true {work.folders.append(path);continue}
-                guard v.isRegularFile == true && v.isSymbolicLink != true else {throw ImportError("特殊ファイルを検出しました")}
-                var f=MediaFile(workID:work.id,path:path,bytes:Int64(v.fileSize ?? 0),digest:try digest(url,control:control))
-                // Duration is resolved lazily during playback; no full decode is necessary.
-                f.duration=0
+                if entry.isDirectory {work.folders.append(entry.path);continue}
+                let f=MediaFile(workID:work.id,path:entry.path,bytes:entry.bytes,digest:try digest(entry.url,control:control))
                 files.append(f)
             }
             guard !files.isEmpty else{throw ImportError("圧縮ファイルにデータがありません")}
