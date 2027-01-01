@@ -21,6 +21,7 @@ import Speech
     @Published var videoURL:URL?
     @Published private(set) var miniPlayerHidden=UserDefaults.standard.bool(forKey:"loop.mini.hidden")
     let transcription=LoopTranscriptionManager()
+    weak var dlsiteSession:LOOPDLsitePreview?
     let root:URL
     @Published private(set) var externalLibrary=false
     @Published private(set) var storageMoving=false
@@ -308,6 +309,7 @@ import Speech
     }
     func loadCurrent(autoPlay:Bool,position:Double){
         guard !storageBlocked else{return}
+        if autoPlay && dlsiteSession?.hasRemoteAudio==true{dlsiteSession?.stopAudio()}
         restoreAttempted=true
         player?.stop();player=nil;playing=false
         guard let f=current else{elapsed=0;duration=0;nowPlaying();return}
@@ -333,6 +335,7 @@ import Speech
         guard !storageBlocked else{return}
         if playing{pause();return}
         guard current != nil else{return}
+        if dlsiteSession?.hasRemoteAudio==true{dlsiteSession?.stopAudio()}
         if player==nil || !restoreAttempted {loadCurrent(autoPlay:true,position:elapsed);return}
         do{try AVAudioSession.sharedInstance().setCategory(.playback);try AVAudioSession.sharedInstance().setActive(true)
             if let p=player {if p.currentTime>=p.duration-0.05{p.currentTime=0};playing=p.play()}
@@ -380,6 +383,7 @@ import Speech
         }
     }
     func nowPlaying(){
+        if let remote=dlsiteSession,remote.currentAudio != nil{remote.nowPlaying();return}
         guard let f=current else{MPNowPlayingInfoCenter.default().nowPlayingInfo=nil;return}
         var info:[String:Any]=[
             MPMediaItemPropertyTitle:state.hideMetadata ? "音声再生中":f.name,
@@ -395,22 +399,23 @@ import Speech
     }
     private func installRemote(){
         let c=MPRemoteCommandCenter.shared()
-        c.playCommand.addTarget{[weak self]_ in Task{@MainActor in if self?.playing==false{self?.toggle()}};return .success}
-        c.pauseCommand.addTarget{[weak self]_ in Task{@MainActor in self?.pause()};return .success}
-        c.togglePlayPauseCommand.addTarget{[weak self]_ in Task{@MainActor in self?.toggle()};return .success}
-        c.nextTrackCommand.addTarget{[weak self]_ in Task{@MainActor in self?.next()};return .success}
-        c.previousTrackCommand.addTarget{[weak self]_ in Task{@MainActor in self?.previous()};return .success}
+        c.playCommand.addTarget{[weak self]_ in Task{@MainActor in if let remote=self?.dlsiteSession,remote.hasRemoteAudio{remote.resumeAudio()}else if self?.playing==false{self?.toggle()}};return .success}
+        c.pauseCommand.addTarget{[weak self]_ in Task{@MainActor in if let remote=self?.dlsiteSession,remote.hasRemoteAudio{remote.pauseAudio()}else{self?.pause()}};return .success}
+        c.togglePlayPauseCommand.addTarget{[weak self]_ in Task{@MainActor in if let remote=self?.dlsiteSession,remote.hasRemoteAudio{remote.toggleAudio()}else{self?.toggle()}};return .success}
+        c.nextTrackCommand.addTarget{[weak self]_ in Task{@MainActor in if let remote=self?.dlsiteSession,remote.hasRemoteAudio{remote.nextAudio()}else{self?.next()}};return .success}
+        c.previousTrackCommand.addTarget{[weak self]_ in Task{@MainActor in if let remote=self?.dlsiteSession,remote.hasRemoteAudio{remote.previousAudio()}else{self?.previous()}};return .success}
         c.skipForwardCommand.preferredIntervals=[10];c.skipBackwardCommand.preferredIntervals=[10]
-        c.skipForwardCommand.addTarget{[weak self]_ in Task{@MainActor in self?.skip(10)};return .success}
-        c.skipBackwardCommand.addTarget{[weak self]_ in Task{@MainActor in self?.skip(-10)};return .success}
-        c.changePlaybackPositionCommand.addTarget{[weak self] e in guard let e=e as? MPChangePlaybackPositionCommandEvent else{return .commandFailed};Task{@MainActor in self?.seek(e.positionTime)};return .success}
+        c.skipForwardCommand.addTarget{[weak self]_ in Task{@MainActor in if let remote=self?.dlsiteSession,remote.hasRemoteAudio{remote.seekAudio(remote.audioElapsed+10)}else{self?.skip(10)}};return .success}
+        c.skipBackwardCommand.addTarget{[weak self]_ in Task{@MainActor in if let remote=self?.dlsiteSession,remote.hasRemoteAudio{remote.seekAudio(remote.audioElapsed-10)}else{self?.skip(-10)}};return .success}
+        c.changePlaybackPositionCommand.addTarget{[weak self] e in guard let e=e as? MPChangePlaybackPositionCommandEvent else{return .commandFailed};Task{@MainActor in if let remote=self?.dlsiteSession,remote.hasRemoteAudio{remote.seekAudio(e.positionTime)}else{self?.seek(e.positionTime)}};return .success}
     }
     @objc private func interruption(_ n:Notification){
         guard let raw=n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,let type=AVAudioSession.InterruptionType(rawValue:raw) else{return}
+        if let remote=dlsiteSession,remote.hasRemoteAudio {if type == .began{remote.pauseAudio()};return}
         if type == .began{resumeAfterInterruption=playing;pause()}
         else if resumeAfterInterruption{let options=AVAudioSession.InterruptionOptions(rawValue:n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0);resumeAfterInterruption=false;if options.contains(.shouldResume){toggle()}}
     }
-    @objc private func routeChange(_ n:Notification){if let v=n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,v==AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue{pause()}}
+    @objc private func routeChange(_ n:Notification){if let v=n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,v==AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue{if let remote=dlsiteSession,remote.hasRemoteAudio{remote.pauseAudio()}else{pause()}}}
     // Stable UUIDs preserve playlist links on rename and move.
     func renameWork(_ id:UUID,_ title:String){if let i=state.works.firstIndex(where:{$0.id==id}),!title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty{state.works[i].title=title;save()}}
     func setWorkTags(_ id:UUID,_ tags:String){if let i=state.works.firstIndex(where:{$0.id==id}){state.works[i].tags=tags.split(separator:",").map{String($0).trimmingCharacters(in:.whitespaces)};save()}}

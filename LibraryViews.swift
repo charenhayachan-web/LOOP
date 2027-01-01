@@ -38,7 +38,7 @@ enum FilterChoice:String,CaseIterable {case all="すべて",favorite="お気に�
             Picker("ライブラリ",selection:$dlsiteMode){
                 Text("端末内").tag(false)
                 Text("DLsite").tag(true)
-            }.pickerStyle(.segmented).padding(.horizontal,16).padding(.top,6)
+            }.pickerStyle(.segmented).padding(.horizontal,16).padding(.top,6).padding(.bottom,4).background(Color.black)
             if dlsiteMode {LOOPDLsiteLibraryView()}
             else{localContent}
         }.background(.black).navigationTitle("ライブラリ")

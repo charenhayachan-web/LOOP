@@ -1,5 +1,7 @@
 import SwiftUI
 import AVKit
+import AVFoundation
+import MediaPlayer
 import QuickLook
 import WebKit
 import UIKit
@@ -402,6 +404,103 @@ private struct LOOPDLsiteResult:Decodable {
     let items:[LOOPDLsiteWork]?
     let missing:Int?
 }
+// Playback-only adapter for purchased, browser-playable audio.
+// No original archive, offline download, cookie export, or DRM processing.
+struct LOOPDLsiteTrack: Identifiable, Equatable {
+    let id:String
+    let name:String
+    let folder:String
+    let asset:String
+    let seconds:Double?
+}
+private struct LOOPDLsiteCatalog {
+    let revision:String
+    let tracks:[LOOPDLsiteTrack]
+    static func parse(_ data:Data,workID:String)throws->Self {
+        guard data.count<=12_000_000,
+              let root=try JSONSerialization.jsonObject(with:data) as? [String:Any],
+              let tree=root["tree"] as? [[String:Any]],
+              let files=root["playfile"] as? [String:Any] else{throw ImportError("ファイル一覧の応答形式が不明です。")}
+        if let returned=root["workno"] as? String,returned != workID {throw ImportError("作品IDが一致しません。")}
+        let revision=(root["revision"] as? String) ?? (root["revision"] as? NSNumber)?.stringValue ?? String(Int(Date().timeIntervalSince1970))
+        guard !revision.isEmpty,revision.count<=128 else{throw ImportError("作品情報を検証できません。")}
+        var tracks=[LOOPDLsiteTrack](),seen=Set<String>(),nodes=0
+        func walk(_ entries:[[String:Any]],_ parent:String,_ depth:Int)throws{
+            guard depth<=32 else{throw ImportError("フォルダ階層が深すぎます。")}
+            for entry in entries {
+                nodes+=1
+                guard nodes<=25000 else{throw ImportError("ファイル数が多すぎます。")}
+                guard let name=entry["name"] as? String, !name.isEmpty,name.count<=1024,
+                      !name.contains("/"),!name.contains("\\"),name != ".",name != ".." else{continue}
+                let path=parent.isEmpty ? name:parent+"/"+name
+                if entry["type"] as? String == "folder" {
+                    if let children=entry["children"] as? [[String:Any]]{try walk(children,path,depth+1)}
+                    continue
+                }
+                guard let hash=entry["hashname"] as? String,
+                      let file=files[hash] as? [String:Any],file["type"] as? String == "audio" else{continue}
+                // Manifest variations: optimized media is under audio or files.
+                guard let variants=(file["audio"] as? [String:Any]) ?? (file["files"] as? [String:Any]),
+                      let optimized=variants["optimized"] as? [String:Any],
+                      let asset=optimized["name"] as? String,
+                      asset.range(of:#"^[A-Za-z0-9_.-]{1,240}$"#,options:.regularExpression) != nil,
+                      asset != ".",asset != "..",
+                      ["mp3","m4a","aac","wav","flac","aif","aiff","caf"].contains((asset as NSString).pathExtension.lowercased()),
+                      ["false","0",""].contains(String(describing:optimized["crypt"] ?? "").lowercased()),
+                      ["false","0",""].contains(String(describing:optimized["drm"] ?? "").lowercased()),
+                      ["false","0",""].contains(String(describing:file["crypt"] ?? "").lowercased()),
+                      ["false","0",""].contains(String(describing:file["drm"] ?? "").lowercased()),
+                      seen.insert(path).inserted else{continue}
+                let d=(optimized["duration"] as? NSNumber)?.doubleValue
+                tracks.append(.init(id:path,name:name,folder:parent,asset:asset,seconds:d.flatMap{$0.isFinite && $0>0 ? $0:nil}))
+            }
+        }
+        try walk(tree,"",0)
+        return .init(revision:revision,tracks:tracks)
+    }
+}
+private struct LOOPDLsitePlaybackGrant:Decodable {
+    let ok:Bool
+    let status:Int?
+    let stage:String?
+    let url:String?
+}
+private final class LOOPDLsiteManifestDelegate:NSObject,URLSessionTaskDelegate,@unchecked Sendable {
+    func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,
+                    newRequest request:URLRequest,completionHandler:@escaping(URLRequest?)->Void){completionHandler(nil)}
+}
+private enum LOOPDLsiteAudioNetwork {
+    // Only a first-party, exact work path. A different host/path is rejected.
+    static func directory(_ workID:String)->String? {
+        guard workID.range(of:#"^(RJ|VJ|BJ)[0-9]{6,10}$"#,options:.regularExpression) != nil,
+              let number=Int64(workID.dropFirst(2)),number>0,
+              let floor=["RJ":"doujin","VJ":"professional","BJ":"books"][String(workID.prefix(2))] else{return nil}
+        let rounded=String(((number+999)/1000)*1000)
+        let bucket=String(repeating:"0",count:max(0,workID.count-2-rounded.count))+rounded
+        return "/content/work/"+floor+"/"+String(workID.prefix(2))+bucket+"/"+workID+"/"
+    }
+    static func validate(_ raw:String?,workID:String,asset:String?)->URL?{
+        guard let raw,raw.count<16000,let url=URL(string:raw),
+              url.scheme=="https",url.host=="play.dl.dlsite.com",url.user==nil,url.password==nil,
+              url.port==nil || url.port==443,url.fragment==nil,url.query != nil,
+              let dir=directory(workID),url.path==dir+(asset.map{"optimized/"+$0} ?? "ziptree.json") else{return nil}
+        return url
+    }
+    static func manifest(_ url:URL)async throws->(Data,Int){
+        let config=URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies=false;config.httpCookieStorage=nil;config.urlCache=nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest=20;config.timeoutIntervalForResource=30
+        let session=URLSession(configuration:config,delegate:LOOPDLsiteManifestDelegate(),delegateQueue:nil)
+        defer{session.finishTasksAndInvalidate()}
+        var request=URLRequest(url:url)
+        request.setValue("application/json",forHTTPHeaderField:"Accept")
+        let (data,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse else{throw ImportError("ファイル一覧の応答が不明です。")}
+        return(data,http.statusCode)
+    }
+}
+
 @MainActor final class LOOPDLsitePreview: NSObject,ObservableObject,WKNavigationDelegate,WKUIDelegate {
     @Published private(set) var works:[LOOPDLsiteWork]=[]
     @Published private(set) var total:Int?
@@ -412,11 +511,32 @@ private struct LOOPDLsiteResult:Decodable {
     @Published private(set) var message=""
     @Published private(set) var errorMessage:String?
     @Published private(set) var completed=false
+    @Published private(set) var audioBusy=false
+    @Published private(set) var audioError:String?
+    @Published private(set) var catalogID:String?
+    @Published private(set) var tracks:[LOOPDLsiteTrack]=[]
+    @Published private(set) var currentAudio:LOOPDLsiteTrack?
+    @Published private(set) var currentAudioWork:LOOPDLsiteWork?
+    @Published private(set) var audioPlaying=false
+    @Published private(set) var audioWaiting=false
+    @Published private(set) var audioElapsed:Double=0
+    @Published private(set) var audioDuration:Double=0
+    private var catalogRevision=""
+    private var audioGeneration=UUID()
+    private var remotePlayer:AVPlayer?
+    private var timeObserver:Any?
+    private var statusObserver:NSKeyValueObservation?
+    private var controlObserver:NSKeyValueObservation?
+    private var endObserver:NSObjectProtocol?
+    private var failedObserver:NSObjectProtocol?
+    private var audioQueue:[LOOPDLsiteTrack]=[]
+    private var audioIndex=0
+    private weak var localStore:LoopStore?
     private var generation=UUID()
     private var lastSync:Date?
     private let pauseSeconds:TimeInterval=20
     private(set) var lastReceived:Date?
-    var canSync:Bool {ready && !syncing && !connectionDenied}
+    var canSync:Bool {ready && !syncing && !audioBusy && !connectionDenied}
     var pageHost:String {web?.url?.host ?? "play.dlsite.com"}
 
     // Nonpersistent WebKit datastore: login cookies remain inside this WebView,
@@ -438,12 +558,14 @@ private struct LOOPDLsiteResult:Decodable {
         }
     }
     func openPlayHome(){
-        guard !syncing else{return}
+        guard !syncing && !audioBusy else{return}
         ready=false;errorMessage=nil
         web?.load(URLRequest(url:LOOPDLsiteHost.play,cachePolicy:.reloadIgnoringLocalCacheData))
     }
     func reset(){
         generation=UUID()
+        stopAudio()
+        audioBusy=false;audioError=nil;catalogID=nil;tracks=[];catalogRevision=""
         web?.stopLoading()
         web?.navigationDelegate=nil
         web?.uiDelegate=nil
@@ -459,7 +581,7 @@ private struct LOOPDLsiteResult:Decodable {
         }
         // Do not switch pages during an API request. No popup or automatic
         // login flow is started from application JavaScript.
-        if syncing,navigationAction.targetFrame?.isMainFrame != false {decisionHandler(.cancel);return}
+        if (syncing || audioBusy),navigationAction.targetFrame?.isMainFrame != false {decisionHandler(.cancel);return}
         decisionHandler(.allow)
     }
     func webView(_ webView:WKWebView,decidePolicyFor navigationResponse:WKNavigationResponse,
@@ -474,7 +596,7 @@ private struct LOOPDLsiteResult:Decodable {
     }
     func webView(_ webView:WKWebView,createWebViewWith configuration:WKWebViewConfiguration,
                  for navigationAction:WKNavigationAction,windowFeatures:WKWindowFeatures)->WKWebView?{
-        if !syncing,LOOPDLsiteHost.loginNavigation(navigationAction.request.url){webView.load(navigationAction.request)}
+        if !syncing && !audioBusy,LOOPDLsiteHost.loginNavigation(navigationAction.request.url){webView.load(navigationAction.request)}
         else{errorMessage="外部の認証画面は開きません。通常のDLsiteログインを使用してください。"}
         return nil
     }
@@ -497,6 +619,7 @@ private struct LOOPDLsiteResult:Decodable {
         if let lastSync,Date().timeIntervalSince(lastSync)<pauseSeconds {
             errorMessage="連続接続を避けるため、前回の取得開始から20秒ほど待ってください。";return
         }
+        stopAudio();audioError=nil;catalogID=nil;tracks=[];catalogRevision=""
         let token=UUID();generation=token
         lastSync=Date();syncing=true;errorMessage=nil;works=[];total=nil;completed=false;lastReceived=nil;message="購入作品の情報を取得中（最大100件）"
         web.callAsyncJavaScript(Self.purchaseScript,arguments:[:],in:nil,in:.defaultClient){[weak self] result in
@@ -538,6 +661,225 @@ private struct LOOPDLsiteResult:Decodable {
             }
         }
     }
+    func attach(_ store:LoopStore){localStore=store}
+    var hasRemoteAudio:Bool{currentAudio != nil || (audioBusy && !audioQueue.isEmpty)}
+    var canLoadAudio:Bool{ready && !syncing && !audioBusy && !connectionDenied}
+
+    private func reportAudioError(_ stage:String,_ status:Int?=nil){
+        if status==401{
+            audioError="ログイン期限切れの可能性があります。購入一覧を再取得してください。"
+        }else if status==403 || status==429 || status==402{
+            connectionDenied=true
+            audioError="アクセスが拒否・制限されました（HTTP \(status ?? 0)）。試験接続を停止します。"
+            stopAudio()
+        }else{
+            audioError="\(stage)に失敗しました"+(status.map{"（HTTP \($0)）"} ?? "")+"。自動再試行はしません。"
+        }
+    }
+    // Only request a grant for a work already verified in the purchase list.
+    private func sign(_ workID:String,asset:String?,revision:String,generation token:UUID)async throws->URL{
+        guard audioGeneration==token,let web,ready,LOOPDLsiteHost.isPlay(web.url),!web.isLoading,
+              !connectionDenied,completed,works.contains(where:{$0.id==workID}) else{throw ImportError("公式ログインと購入一覧の取得が必要です。")}
+        let raw=try await withCheckedThrowingContinuation{(continuation:CheckedContinuation<Any,Error>) in
+            web.callAsyncJavaScript(Self.audioGrantScript,arguments:["workID":workID,"asset":asset ?? "","revision":revision],in:nil,in:.defaultClient){result in
+                continuation.resume(with:result)
+            }
+        }
+        guard audioGeneration==token else{throw CancellationError()}
+        guard let string=raw as? String,let data=string.data(using:.utf8),
+              let grant=try? JSONDecoder().decode(LOOPDLsitePlaybackGrant.self,from:data) else{throw ImportError("再生認証の応答形式が不明です。")}
+        guard grant.ok,let url=LOOPDLsiteAudioNetwork.validate(grant.url,workID:workID,asset:asset) else{
+            reportAudioError("再生認証",grant.status);throw CancellationError()
+        }
+        return url
+    }
+    func loadAudio(_ work:LOOPDLsiteWork){
+        guard canLoadAudio,completed,works.contains(where:{$0.id==work.id}) else{return}
+        stopAudio()
+        let token=UUID();audioGeneration=token
+        audioBusy=true;audioError=nil;catalogID=work.id;tracks=[];catalogRevision=""
+        Task{@MainActor [weak self] in
+            guard let self else{return}
+            defer{if self.audioGeneration==token{self.audioBusy=false}}
+            do{
+                let url=try await self.sign(work.id,asset:nil,revision:String(Int(Date().timeIntervalSince1970)),generation:token)
+                let (data,status)=try await LOOPDLsiteAudioNetwork.manifest(url)
+                guard self.audioGeneration==token else{return}
+                guard status==200 else{self.reportAudioError("ファイル一覧取得",status);return}
+                let catalog=try LOOPDLsiteCatalog.parse(data,workID:work.id)
+                self.catalogRevision=catalog.revision;self.tracks=catalog.tracks
+            }catch is CancellationError{}catch{
+                if self.audioGeneration==token{self.audioError="ファイル一覧取得に失敗しました。応答形式・通信・作品の対応状況を確認してください。"}
+            }
+        }
+    }
+    func playAudio(_ selection:[LOOPDLsiteTrack],work:LOOPDLsiteWork){
+        guard canLoadAudio,catalogID==work.id,!catalogRevision.isEmpty,!selection.isEmpty,
+              selection.count<=1000,selection.allSatisfy({tracks.contains($0)}) else{return}
+        stopAudio()
+        audioQueue=selection;audioIndex=0
+        playAudioIndex(0,work:work)
+    }
+    private func playAudioIndex(_ index:Int,work:LOOPDLsiteWork){
+        guard audioQueue.indices.contains(index),canLoadAudio,catalogID==work.id else{return}
+        clearRemotePlayer()
+        localStore?.pause()
+        let track=audioQueue[index],token=UUID();audioGeneration=token
+        audioBusy=true;audioError=nil;audioIndex=index
+        currentAudio=track;currentAudioWork=work;audioWaiting=true;audioPlaying=false;audioElapsed=0;audioDuration=track.seconds ?? 0
+        nowPlaying()
+        Task{@MainActor [weak self] in
+            guard let self else{return}
+            defer{if self.audioGeneration==token{self.audioBusy=false}}
+            do{
+                let url=try await self.sign(work.id,asset:track.asset,revision:self.catalogRevision,generation:token)
+                guard self.audioGeneration==token else{return}
+                try AVAudioSession.sharedInstance().setCategory(.playback,mode:.default)
+                try AVAudioSession.sharedInstance().setActive(true)
+                let item=AVPlayerItem(url:url)
+                let player=AVPlayer(playerItem:item);self.remotePlayer=player
+                self.statusObserver=item.observe(\.status,options:[.initial,.new]){[weak self] _,_ in
+                    Task{@MainActor in
+                        guard let self,self.audioGeneration==token,let current=self.remotePlayer?.currentItem else{return}
+                        if current.status == .failed{self.audioFailed()}
+                    }
+                }
+                self.controlObserver=player.observe(\.timeControlStatus,options:[.initial,.new]){[weak self] _,_ in
+                    Task{@MainActor in
+                        guard let self,self.audioGeneration==token,let p=self.remotePlayer else{return}
+                        self.audioPlaying=p.timeControlStatus == .playing
+                        self.audioWaiting=p.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                        self.nowPlaying()
+                    }
+                }
+                self.timeObserver=player.addPeriodicTimeObserver(forInterval:CMTime(seconds:0.5,preferredTimescale:600),queue:.main){[weak self] time in
+                    Task{@MainActor in
+                        guard let self,self.audioGeneration==token,let item=self.remotePlayer?.currentItem else{return}
+                        if time.seconds.isFinite{self.audioElapsed=max(0,time.seconds)}
+                        let d=item.duration.seconds
+                        if d.isFinite && d>0{self.audioDuration=d}
+                    }
+                }
+                self.endObserver=NotificationCenter.default.addObserver(forName:.AVPlayerItemDidPlayToEndTime,object:item,queue:.main){[weak self]_ in
+                    Task{@MainActor in
+                        guard let self,self.audioGeneration==token else{return}
+                        self.audioPlaying=false;self.audioWaiting=false;self.nowPlaying()
+                        if self.audioQueue.indices.contains(self.audioIndex+1),let work=self.currentAudioWork{
+                            self.playAudioIndex(self.audioIndex+1,work:work)
+                        }
+                    }
+                }
+                self.failedObserver=NotificationCenter.default.addObserver(forName:.AVPlayerItemFailedToPlayToEndTime,object:item,queue:.main){[weak self]_ in
+                    Task{@MainActor in if let self,self.audioGeneration==token{self.audioFailed()}}
+                }
+                player.play()
+            }catch is CancellationError{
+                if self.audioGeneration==token{self.audioWaiting=false;self.audioPlaying=false}
+            }catch{
+                if self.audioGeneration==token{self.audioFailed()}
+            }
+        }
+    }
+    private func audioFailed(){
+        if let status=remotePlayer?.currentItem?.errorLog()?.events.last?.errorStatusCode,
+           [402,403,429].contains(status){
+            reportAudioError("ストリーミング再生",status);return
+        }
+        audioError="ストリーミング再生に失敗しました。認証期限・通信・音声形式を確認し、必要なら作品一覧から選び直してください。"
+        clearRemotePlayer()
+        audioBusy=false;audioWaiting=false;audioPlaying=false
+        nowPlaying()
+    }
+    private func clearRemotePlayer(){
+        remotePlayer?.pause()
+        if let timeObserver {remotePlayer?.removeTimeObserver(timeObserver)}
+        timeObserver=nil;statusObserver=nil;controlObserver=nil
+        if let endObserver{NotificationCenter.default.removeObserver(endObserver)}
+        if let failedObserver{NotificationCenter.default.removeObserver(failedObserver)}
+        endObserver=nil;failedObserver=nil
+        remotePlayer?.replaceCurrentItem(with:nil);remotePlayer=nil
+    }
+    func stopAudio(){
+        let wasRemote=hasRemoteAudio
+        audioGeneration=UUID();clearRemotePlayer()
+        audioQueue=[];audioIndex=0;currentAudio=nil;currentAudioWork=nil
+        audioBusy=false;audioPlaying=false;audioWaiting=false;audioElapsed=0;audioDuration=0
+        if wasRemote{localStore?.nowPlaying()}
+    }
+    func pauseAudio(){
+        if audioBusy && currentAudio != nil{stopAudio();return}
+        remotePlayer?.pause();audioPlaying=false;audioWaiting=false;nowPlaying()
+    }
+    func resumeAudio(){
+        guard !audioBusy,!connectionDenied,let player=remotePlayer else{return}
+        do{try AVAudioSession.sharedInstance().setCategory(.playback,mode:.default);try AVAudioSession.sharedInstance().setActive(true)
+            if audioDuration>0 && audioElapsed>=audioDuration-0.1{player.seek(to:.zero)}
+            player.play()
+        }catch{audioFailed()}
+    }
+    func toggleAudio(){if audioPlaying || audioWaiting{pauseAudio()}else{resumeAudio()}}
+    func seekAudio(_ time:Double){
+        guard let player=remotePlayer,time.isFinite,audioDuration>0 else{return}
+        audioElapsed=max(0,min(time,audioDuration))
+        player.seek(to:CMTime(seconds:audioElapsed,preferredTimescale:600))
+        nowPlaying()
+    }
+    func nextAudio(){
+        guard let work=currentAudioWork,!audioBusy else{return}
+        if audioQueue.indices.contains(audioIndex+1){playAudioIndex(audioIndex+1,work:work)}
+        else{pauseAudio()}
+    }
+    func previousAudio(){
+        guard let work=currentAudioWork,!audioBusy else{return}
+        if audioElapsed>3{seekAudio(0)}
+        else if audioQueue.indices.contains(audioIndex-1){playAudioIndex(audioIndex-1,work:work)}
+    }
+    func nowPlaying(){
+        guard let track=currentAudio else{return}
+        let hidden=localStore?.state.hideMetadata ?? true
+        var info:[String:Any]=[MPMediaItemPropertyTitle:hidden ? "音声再生中":track.name,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime:audioElapsed,
+            MPNowPlayingInfoPropertyPlaybackRate:audioPlaying ? 1.0:0.0]
+        if audioDuration>0{info[MPMediaItemPropertyPlaybackDuration]=audioDuration}
+        if !hidden{info[MPMediaItemPropertyAlbumTitle]=currentAudioWork?.title ?? "DLsite"}
+        MPNowPlayingInfoCenter.default().nowPlayingInfo=info
+    }
+
+    // Request an ephemeral signed link, only for the indicated work and one
+    // validated browser-optimized audio file (or the JSON catalog).
+    // Never expose the response's raw authorization object to Swift or disk.
+    nonisolated static let audioGrantScript = #"""
+    if(location.origin!=="https://play.dlsite.com") return JSON.stringify({ok:false,stage:"origin",status:401});
+    if(typeof workID!=="string" || !/^(RJ|VJ|BJ)[0-9]{6,10}$/.test(workID) ||
+       typeof asset!=="string" || (asset && (!/^[A-Za-z0-9_.-]{1,240}$/.test(asset) || asset==="." || asset==="..")) ||
+       typeof revision!=="string" || revision.length>128) return JSON.stringify({ok:false,stage:"input"});
+    const controller=new AbortController();
+    const timer=setTimeout(()=>controller.abort(),15000);
+    try {
+      const auth=await fetch("/api/v4/download/sign/url?workno="+encodeURIComponent(workID),{
+        method:"GET",credentials:"same-origin",redirect:"error",cache:"no-store",
+        headers:{"Accept":"application/json","X-Requested-With":"XMLHttpRequest"},signal:controller.signal
+      });
+      if(!auth.ok) return JSON.stringify({ok:false,stage:"sign",status:auth.status});
+      if(!(auth.headers.get("content-type")||"").toLowerCase().includes("json")) return JSON.stringify({ok:false,stage:"sign"});
+      const result=await auth.json();
+      if(!result || !result.params || typeof result.params!=="object" || Array.isArray(result.params)) return JSON.stringify({ok:false,stage:"sign"});
+      const items=Object.entries(result.params);
+      if(!items.length || items.length>12 || items.some(([k,v])=>!/^[-A-Za-z0-9_]{1,50}$/.test(k) || k==="v" || (typeof v!=="string" && typeof v!=="number") || String(v).length>12000))
+        return JSON.stringify({ok:false,stage:"sign"});
+      const number=Number(workID.slice(2));
+      if(!Number.isSafeInteger(number)||number<=0)return JSON.stringify({ok:false,stage:"input"});
+      const block=String(Math.ceil(number/1000)*1000).padStart(workID.length-2,"0");
+      const prefix=workID.slice(0,2);
+      const floor={RJ:"doujin",BJ:"books",VJ:"professional"}[prefix];
+      const uri=new URL("https://play.dl.dlsite.com/content/work/"+floor+"/"+prefix+block+"/"+workID+"/"+(asset?"optimized/"+encodeURIComponent(asset):"ziptree.json"));
+      uri.searchParams.set("v",revision);
+      for(const [k,v] of items)uri.searchParams.set(k,String(v));
+      return JSON.stringify({ok:true,url:uri.href});
+    }catch{return JSON.stringify({ok:false,stage:"network"});}
+    finally{clearTimeout(timer);}
+    """#
+
     // Execute only in the already authenticated first-party page. The
     // endpoint allow-list is constant; GETs and a read-only metadata lookup.
     // Strips all account identifiers, auth headers, tokens, and raw responses.
@@ -662,7 +1004,7 @@ private struct LOOPDLsiteWebSurface:UIViewRepresentable{
                         Label("購入作品の一覧を取得",systemImage:"arrow.triangle.2.circlepath")
                             .frame(maxWidth:.infinity)
                     }.buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black).disabled(!session.canSync)
-                    Text("音声は取得しません。アカウントの操作やパスワード保存は行いません。")
+                    Text("この画面では購入一覧のみ取得します。アカウントの操作やパスワード保存は行いません。")
                         .font(.caption2).foregroundStyle(.secondary)
                 }.padding(12).background(Color(white:0.12))
             }.background(.black).navigationTitle("DLsite公式ログイン").navigationBarTitleDisplayMode(.inline)
@@ -712,11 +1054,25 @@ private struct LOOPDLsiteCover:View{
     let rawURL:String?
     @State private var image:UIImage?
     var body:some View{
-        ZStack{
-            Color(white:0.15)
-            if let image{Image(uiImage:image).resizable().scaledToFill()}
-            else{Image(systemName:"waveform").font(.system(size:30,weight:.light)).foregroundStyle(.secondary)}
-        }.aspectRatio(1,contentMode:.fit).clipped().clipShape(RoundedRectangle(cornerRadius:12))
+        // The placeholder determines the square layout. The actual image
+        // is an overlay, so its aspect ratio cannot resize the grid cell.
+        Color(white:0.15)
+            .aspectRatio(1,contentMode:.fit)
+            .overlay{
+                GeometryReader{g in
+                    ZStack{
+                        if let image{
+                            Image(uiImage:image).resizable().scaledToFill()
+                                .frame(width:g.size.width,height:g.size.height)
+                                .clipped()
+                        }else{
+                            Image(systemName:"waveform").font(.system(size:30,weight:.light))
+                                .foregroundStyle(.secondary)
+                        }
+                    }.frame(width:g.size.width,height:g.size.height)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius:12))
             .task(id:rawURL){
                 image=nil
                 if let url=LOOPDLsiteHost.cover(rawURL){
@@ -752,9 +1108,9 @@ private struct LOOPDLsiteCover:View{
                     Spacer()
                     Button{if session.web==nil{confirm=true}else{showLogin=true}}label:{
                         Label(session.web==nil ? "接続":"再取得",systemImage:session.web==nil ? "person.crop.circle":"arrow.clockwise")
-                    }.buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black).disabled(session.syncing || session.connectionDenied)
+                    }.buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black).disabled(session.syncing || session.audioBusy || session.connectionDenied)
                 }
-                Text("接続試験：購入一覧のみ。最大100件を表示。音声再生・文字起こしは未対応。")
+                Text("接続試験：最大100件。作品を開くと再生用の音声一覧を取得します。")
                     .font(.caption).foregroundStyle(.secondary)
                 if let error=session.errorMessage{
                     Text(error).foregroundStyle(.orange).font(.caption)
@@ -763,27 +1119,18 @@ private struct LOOPDLsiteCover:View{
                     Toggle("音声作品のみ",isOn:$audioOnly).font(.subheadline)
                     if items.isEmpty{ContentUnavailableView("該当する作品がありません",systemImage:"square.stack")}
                     else{
-                        LazyVGrid(columns:[GridItem(.flexible(),spacing:12),GridItem(.flexible(),spacing:12)],spacing:18){
+                        LazyVGrid(columns:[GridItem(.flexible(minimum:0),spacing:12),GridItem(.flexible(minimum:0),spacing:12)],spacing:18){
                             ForEach(items){work in
                                 NavigationLink{
-                                    ScrollView{
-                                        VStack(alignment:.leading,spacing:14){
-                                            LOOPDLsiteCover(rawURL:work.cover).frame(maxWidth:260).frame(maxWidth:.infinity)
-                                            Text(work.title).font(.title2.bold())
-                                            if !work.maker.isEmpty{Text(work.maker).foregroundStyle(.secondary)}
-                                            LabeledContent("作品ID",value:work.id)
-                                            if !work.purchased.isEmpty{LabeledContent("購入日",value:work.purchased)}
-                                            if !work.type.isEmpty{LabeledContent("作品タイプ",value:work.type)}
-                                            Text("この版では購入確認と作品情報表示までです。再生する音声ファイルは取得していません。")
-                                                .foregroundStyle(.secondary).font(.subheadline)
-                                        }.padding(20)
-                                    }.navigationTitle("作品情報").navigationBarTitleDisplayMode(.inline)
+                                    LOOPDLsiteWorkView(work:work)
                                 }label:{
                                     VStack(alignment:.leading,spacing:5){
                                         LOOPDLsiteCover(rawURL:work.cover)
-                                        Text(work.title).font(.subheadline.weight(.semibold)).lineLimit(2)
+                                        Text(work.title).font(.subheadline.weight(.semibold)).lineLimit(2,reservesSpace:true)
+                                            .frame(maxWidth:.infinity,alignment:.leading)
                                         Text(work.maker.isEmpty ? work.id:work.maker).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                    }.frame(maxWidth:.infinity,alignment:.leading)
+                                            .frame(maxWidth:.infinity,alignment:.leading)
+                                    }.frame(maxWidth:.infinity,alignment:.leading).clipped()
                                 }.buttonStyle(.plain)
                             }
                         }
@@ -797,18 +1144,171 @@ private struct LOOPDLsiteCover:View{
                 }
                 if session.web != nil{
                     Button("接続を終了・一覧を消去",role:.destructive){confirmReset=true}
-                        .font(.caption).disabled(session.syncing).padding(.top,12)
+                        .font(.caption).disabled(session.syncing || session.audioBusy).padding(.top,12)
                 }
             }.padding(16)
-        }.background(.black).searchable(text:$search,prompt:"作品名・サークル・ID")
+        }.clipped().background(.black).searchable(text:$search,prompt:"作品名・サークル・ID")
             .confirmationDialog("DLsite非公式接続を試しますか？",isPresented:$confirm,titleVisibility:.visible){
                 Button("リスクを理解して接続"){session.startLogin();showLogin=true}
             }message:{
-                Text("DLsiteの公式外部APIではなく、利用許可やアカウントへの影響は未確認です。通常の本人認証を経て、購入情報だけを読み取ります。認証ブロックは回避しません。パスワード・Cookie・購入一覧はLOOPの保存ファイルや外部サーバーへ書き出しません。")
+                Text("DLsiteの公式外部APIではなく、利用許可やアカウントへの影響は未確認です。通常の本人認証を経て、購入情報と再生許可のある音声にアクセスします。認証ブロックは回避しません。パスワード・Cookie・購入一覧や音声はLOOPの保存ファイルや外部サーバーへ書き出しません。")
             }
             .confirmationDialog("この試験接続を終了しますか？",isPresented:$confirmReset){
                 Button("終了して一覧を消去",role:.destructive){session.reset()}
             }message:{Text("一時セッションと取得した一覧を消去します。端末内の作品は消えません。")}
             .sheet(isPresented:$showLogin){LOOPDLsiteLogin(session:session)}
+    }
+}
+
+@MainActor private struct LOOPDLsiteWorkView:View {
+    @EnvironmentObject var session:LOOPDLsitePreview
+    let work:LOOPDLsiteWork
+    @State private var choosing=false
+    @State private var selection:[LOOPDLsiteTrack]=[]
+    private var tracks:[LOOPDLsiteTrack]{session.catalogID==work.id ? session.tracks:[]}
+    var body:some View{
+        ScrollView{
+            VStack(alignment:.leading,spacing:18){
+                HStack(alignment:.center,spacing:14){
+                    LOOPDLsiteCover(rawURL:work.cover).frame(width:116)
+                    VStack(alignment:.leading,spacing:6){
+                        Text(work.title).font(.headline).fixedSize(horizontal:false,vertical:true)
+                        if !work.maker.isEmpty{Text(work.maker).font(.subheadline).foregroundStyle(.secondary)}
+                        Text(work.id).font(.caption).foregroundStyle(.secondary)
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }
+                if !tracks.isEmpty{
+                    HStack(spacing:10){
+                        Button{session.playAudio(tracks,work:work)}label:{
+                            Label("すべて再生",systemImage:"play.fill").frame(maxWidth:.infinity)
+                        }.buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
+                        Button{selection=[];choosing=true}label:{
+                            Label("選んで再生",systemImage:"list.number").frame(maxWidth:.infinity)
+                        }.buttonStyle(.bordered).tint(.white)
+                    }.font(.subheadline).disabled(!session.canLoadAudio)
+                }
+                HStack{
+                    Text("音声").font(.headline)
+                    if !tracks.isEmpty{Text("\(tracks.count) トラック").font(.caption).foregroundStyle(.secondary)}
+                    Spacer()
+                    if session.audioBusy{ProgressView().tint(.white)}
+                    Button{session.loadAudio(work)}label:{Image(systemName:"arrow.clockwise").font(.title3)}
+                        .disabled(!session.canLoadAudio).accessibilityLabel("音声一覧を取得")
+                }
+                if let error=session.audioError{Text(error).font(.caption).foregroundStyle(.orange)}
+                if tracks.isEmpty{
+                    if session.audioBusy{
+                        Text("作品の音声一覧を取得中…").foregroundStyle(.secondary)
+                    }else{
+                        Text(session.catalogID==work.id && session.audioError==nil ? "対応する音声がありません。":"音声ファイル一覧を取得してください。").font(.subheadline).foregroundStyle(.secondary)
+                        Button{session.loadAudio(work)}label:{Label("音声一覧を取得",systemImage:"list.bullet").frame(maxWidth:.infinity)}
+                            .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black).disabled(!session.canLoadAudio)
+                    }
+                }else{
+                    LazyVStack(spacing:0){
+                        ForEach(tracks){track in
+                            Button{session.playAudio([track],work:work)}label:{
+                                HStack(spacing:12){
+                                    Image(systemName:session.currentAudioWork?.id==work.id && session.currentAudio?.id==track.id ? "speaker.wave.2.fill":"waveform")
+                                        .foregroundStyle(.secondary).frame(width:24)
+                                    VStack(alignment:.leading,spacing:4){
+                                        Text(track.name).font(.subheadline).lineLimit(2)
+                                        if !track.folder.isEmpty{Text(track.folder).font(.caption).foregroundStyle(.secondary).lineLimit(1)}
+                                    }.frame(maxWidth:.infinity,alignment:.leading)
+                                    if let seconds=track.seconds{Text(durationText(seconds)).font(.caption).foregroundStyle(.secondary)}
+                                }.padding(12).contentShape(Rectangle())
+                            }.buttonStyle(.plain).disabled(!session.canLoadAudio)
+                            Divider().padding(.leading,48)
+                        }
+                    }.background(Color(white:0.10),in:RoundedRectangle(cornerRadius:14))
+                }
+                Text("試験版・ネット接続が必要です。DLsite Playの再生用音声を使用します。端末への保存・DLsite音声の文字起こしは未対応です。")
+                    .foregroundStyle(.secondary).font(.caption)
+            }.padding(16)
+        }.navigationTitle("作品").navigationBarTitleDisplayMode(.inline)
+            .onAppear{if session.catalogID != work.id && session.canLoadAudio {session.loadAudio(work)}}
+            .sheet(isPresented:$choosing){
+                NavigationStack{
+                    List{
+                        Section("選択した順番"){
+                            if selection.isEmpty{Text("下から音声を選んでください。同じ音声も追加できます。").font(.caption).foregroundStyle(.secondary)}
+                            ForEach(Array(selection.enumerated()),id:\.offset){_,track in Text(track.name).font(.subheadline)}
+                                .onDelete{selection.remove(atOffsets:$0)}
+                                .onMove{selection.move(fromOffsets:$0,toOffset:$1)}
+                        }
+                        Section("音声を追加"){
+                            ForEach(tracks){track in
+                                Button{if selection.count<1000{selection.append(track)}}label:{
+                                    HStack{Text(track.name).lineLimit(2);Spacer();Image(systemName:"plus.circle")}
+                                }.disabled(selection.count>=1000)
+                            }
+                        }
+                    }.navigationTitle("選んで再生").navigationBarTitleDisplayMode(.inline)
+                    .toolbar{
+                        ToolbarItem(placement:.cancellationAction){Button("閉じる"){choosing=false}}
+                        ToolbarItem(placement:.principal){Text("\(selection.count) 件").font(.headline)}
+                        ToolbarItem(placement:.confirmationAction){Button("再生"){session.playAudio(selection,work:work);choosing=false}.disabled(selection.isEmpty || !session.canLoadAudio)}
+                        ToolbarItem(placement:.bottomBar){EditButton()}
+                    }
+                }
+            }
+    }
+}
+
+@MainActor struct LOOPDLsiteMiniPlayer:View{
+    @EnvironmentObject var session:LOOPDLsitePreview
+    @State private var expanded=false
+    var body:some View{
+        if let track=session.currentAudio{
+            VStack(alignment:.leading,spacing:8){
+                HStack(spacing:12){
+                    Button{expanded=true}label:{
+                        HStack(spacing:10){
+                            Image(systemName:"waveform").font(.title3).frame(width:42,height:42)
+                                .background(Color(white:0.19),in:RoundedRectangle(cornerRadius:9))
+                            VStack(alignment:.leading,spacing:3){
+                                Text(track.name).font(.subheadline.bold()).lineLimit(1)
+                                Text(session.audioWaiting ? "接続中…" : "DLsite · "+(session.currentAudioWork?.title ?? "")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            Spacer(minLength:0)
+                        }
+                    }.buttonStyle(.plain)
+                    if session.audioWaiting{ProgressView().tint(.white)}
+                    Button{session.toggleAudio()}label:{Image(systemName:session.audioPlaying || session.audioWaiting ? "pause.fill":"play.fill").font(.title2)}
+                        .accessibilityLabel("再生・一時停止")
+                    Button{session.nextAudio()}label:{Image(systemName:"forward.end.fill").font(.title3)}.disabled(session.audioBusy)
+                        .accessibilityLabel("次の音声")
+                    Button{session.stopAudio()}label:{Image(systemName:"xmark").font(.subheadline)}.accessibilityLabel("再生終了")
+                }
+                if let error=session.audioError{Text(error).font(.caption2).foregroundStyle(.orange)}
+            }.padding(12).background(Color(white:0.12),in:RoundedRectangle(cornerRadius:14)).padding(.horizontal,8).padding(.bottom,3)
+            .simultaneousGesture(DragGesture(minimumDistance:20).onEnded{v in
+                if !session.audioPlaying && !session.audioWaiting && (abs(v.translation.width)>80 || v.translation.height>65){session.stopAudio()}
+            })
+            .sheet(isPresented:$expanded){
+                VStack(spacing:20){
+                    Capsule().fill(Color.gray).frame(width:36,height:4).padding(.top,12)
+                    Spacer()
+                    LOOPDLsiteCover(rawURL:session.currentAudioWork?.cover).frame(maxWidth:280)
+                    Text(session.currentAudio?.name ?? "").font(.title2.bold()).multilineTextAlignment(.center).lineLimit(3)
+                    Text(session.currentAudioWork?.title ?? "").font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                    if session.audioWaiting{ProgressView("接続中")}
+                    Slider(value:Binding(get:{min(max(0,session.audioElapsed),max(1,session.audioDuration))},set:{session.seekAudio($0)}),in:0...max(1,session.audioDuration))
+                        .disabled(session.audioDuration<=0)
+                    HStack{Text(durationText(session.audioElapsed));Spacer();Text(durationText(session.audioDuration))}.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    HStack(spacing:26){
+                        Button{session.previousAudio()}label:{Image(systemName:"backward.end.fill").font(.title2)}
+                        Button{session.seekAudio(session.audioElapsed-10)}label:{Image(systemName:"gobackward.10").font(.title2)}
+                        Button{session.toggleAudio()}label:{Image(systemName:session.audioPlaying || session.audioWaiting ? "pause.circle.fill":"play.circle.fill").font(.system(size:62))}
+                        Button{session.seekAudio(session.audioElapsed+10)}label:{Image(systemName:"goforward.10").font(.title2)}
+                        Button{session.nextAudio()}label:{Image(systemName:"forward.end.fill").font(.title2)}
+                    }
+                    if let error=session.audioError{Text(error).font(.caption).foregroundStyle(.orange)}
+                    Spacer()
+                    Button("閉じる"){expanded=false}.padding(.bottom,14)
+                }.padding(.horizontal,24).presentationDragIndicator(.hidden).preferredColorScheme(.dark)
+                .onChange(of:session.currentAudio){_,value in if value==nil{expanded=false}}
+            }
+        }
     }
 }

@@ -11,13 +11,14 @@ import UniformTypeIdentifiers
         WindowGroup {
             RootView().environmentObject(store).environmentObject(store.transcription).environmentObject(dlsitePreview).preferredColorScheme(.dark)
                 .onOpenURL{store.startImport([$0])}
-                .onAppear{store.applicationForeground(phase == .active)}
+                .onAppear{store.dlsiteSession=dlsitePreview;dlsitePreview.attach(store);store.applicationForeground(phase == .active)}
                 .onChange(of:phase){_,value in store.applicationForeground(value == .active)}
         }
     }
 }
 struct RootView:View {
     @EnvironmentObject var store:LoopStore
+    @EnvironmentObject var dlsite:LOOPDLsitePreview
     @State private var tab=0
     @State private var showPlayer=false
     @State private var miniOffset:CGFloat=0
@@ -44,7 +45,8 @@ struct RootView:View {
                     ProgressView(value:store.importProgress).tint(.white)
                 }.padding(12).background(Color(white:0.12))
             }
-            if let f=store.current, !store.miniPlayerHidden {
+            if dlsite.currentAudio != nil {LOOPDLsiteMiniPlayer()}
+            else if let f=store.current, !store.miniPlayerHidden {
                 HStack(spacing:12){
                     Button{showPlayer=true}label:{HStack(spacing:10){
                         CoverView(url:store.cover(for:f),size:42)
