@@ -7,12 +7,17 @@ struct SelectTracksView:View {
     @EnvironmentObject var s:LoopStore
     @Environment(\.dismiss) private var dismiss
     var initial:[UUID]
-    @State private var selected:[UUID]=[]
+    var scopeWorkID:UUID?
+    @State private var selected:[UUID]
     @State private var search=""
     @State private var name=""
     @State private var create=false
     @State private var showOrder=false
-    var matches:[MediaFile]{s.state.files.filter{f in f.kind == .audio && (search.isEmpty || f.path.localizedCaseInsensitiveContains(search) || (s.work(f.workID)?.title.localizedCaseInsensitiveContains(search) ?? false))}.sorted{natural((s.work($0.workID)?.title ?? "")+"/"+$0.path,(s.work($1.workID)?.title ?? "")+"/"+$1.path)}}
+    init(initial:[UUID],scopeWorkID:UUID?=nil){
+        self.initial=initial;self.scopeWorkID=scopeWorkID
+        _selected=State(initialValue:initial)
+    }
+    var matches:[MediaFile]{s.state.files.filter{f in f.kind == .audio && (scopeWorkID == nil || f.workID == scopeWorkID) && (search.isEmpty || f.path.localizedCaseInsensitiveContains(search) || (s.work(f.workID)?.title.localizedCaseInsensitiveContains(search) ?? false))}.sorted{natural((s.work($0.workID)?.title ?? "")+"/"+$0.path,(s.work($1.workID)?.title ?? "")+"/"+$1.path)}}
     var body:some View{
         NavigationStack{
             List{
@@ -34,14 +39,14 @@ struct SelectTracksView:View {
                 VStack(spacing:10){
                     HStack{Text("\(selected.count) 件").font(.subheadline.weight(.medium));Spacer();Button("再生順を見る"){showOrder=true}.disabled(selected.isEmpty)}
                     HStack{
-                        Button{s.play(selected);dismiss()}label:{Label("再生",systemImage:"play.fill").frame(maxWidth:.infinity)}.buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
+                        Button{s.play(selected,ordered:true);dismiss()}label:{Label("再生",systemImage:"play.fill").frame(maxWidth:.infinity)}.buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
                         Menu{Button("次に再生"){s.add(selected,next:true);dismiss()};Button("最後に追加"){s.add(selected);dismiss()};Button("新規プレイリスト"){name="";create=true};Menu("既存のプレイリスト"){ForEach(s.state.playlists){p in Button(p.title){s.appendPlaylist(p.id,selected);dismiss()}}}}label:{Label("追加・保存",systemImage:"plus").frame(maxWidth:.infinity)}.buttonStyle(.bordered)
                     }.disabled(selected.isEmpty)
                 }.padding().background(.ultraThinMaterial)
             }
             .sheet(isPresented:$showOrder){NavigationStack{List{ForEach(Array(selected.enumerated()),id:\.offset){i,id in HStack{Text("\(i+1)").foregroundStyle(.secondary);Text(s.file(id)?.name ?? "削除済み");Spacer()}}.onMove{selected.move(fromOffsets:$0,toOffset:$1)}.onDelete{selected.remove(atOffsets:$0)}}.environment(\.editMode,.constant(.active)).navigationTitle("選択順").toolbar{Button("完了"){showOrder=false}}}}
             .alert("プレイリスト名",isPresented:$create){TextField("名前",text:$name);Button("保存"){s.addPlaylist(name,selected);dismiss()};Button("キャンセル",role:.cancel){}}
-        }.onAppear{selected=initial}
+        }
     }
 }
 struct PlayerView:View {

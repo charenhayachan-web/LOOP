@@ -4,6 +4,10 @@ import AVFoundation
 import MediaPlayer
 import UIKit
 import ImageIO
+import CoreMedia
+#if canImport(Speech)
+import Speech
+#endif
 
 @MainActor final class LoopStore: NSObject, ObservableObject {
     @Published var state=LibraryState()
@@ -15,7 +19,19 @@ import ImageIO
     @Published var importing=false
     @Published var alert:String?
     @Published var videoURL:URL?
+    @Published private(set) var miniPlayerHidden=UserDefaults.standard.bool(forKey:"loop.mini.hidden")
+    let transcription=LoopTranscriptionManager()
     let root:URL
+    @Published private(set) var externalLibrary=false
+    @Published private(set) var storageMoving=false
+    @Published private(set) var restartRequired=false
+    @Published private(set) var storageProblem:String?
+    @Published private(set) var migrationMessage=""
+    @Published private(set) var migrationProgress:Double=0
+    private var storageScope:URL?
+    @Published private var repairRunning=false
+    private var migrationControl:ImportControl?
+    private var appForeground=false
     let fm=FileManager.default
     private var player:AVAudioPlayer?
     private var ticker:Timer?
@@ -27,21 +43,118 @@ import ImageIO
     private var metadataURL:URL { root.appendingPathComponent("library.json") }
     override init() {
         let base=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask).first!
-        root=base.appendingPathComponent("LOOP",isDirectory:true)
+        let internalRoot=base.appendingPathComponent("LOOP",isDirectory:true)
+        var chosen=internalRoot
+        var scope:URL?
+        var startupError:String?
+        var renewedRecord:LibraryLocationRecord?
+        let saved=UserDefaults.standard.data(forKey:IndependentLibrary.key)
+        if let saved {
+            do {
+                let record=try JSONDecoder().decode(LibraryLocationRecord.self,from:saved)
+                var stale=false
+                let folder=try URL(resolvingBookmarkData:record.bookmark,options:[],relativeTo:nil,bookmarkDataIsStale:&stale)
+                guard folder.startAccessingSecurityScopedResource() else{throw ImportError("フォルダのアクセス許可が切れています。")}
+                let candidate=record.inChildFolder ? folder.appendingPathComponent(IndependentLibrary.childName,isDirectory:true):folder
+                do {
+                    _=try IndependentLibrary.read(candidate)
+                    chosen=candidate;scope=folder
+                    if stale,let new=try? folder.bookmarkData(options:.minimalBookmark,includingResourceValuesForKeys:nil,relativeTo:nil){
+                        renewedRecord=LibraryLocationRecord(bookmark:new,inChildFolder:record.inChildFolder)
+                    }
+                }catch{folder.stopAccessingSecurityScopedResource();throw error}
+            }catch{startupError="保存フォルダを開けません。ファイルを再選択してください。 "+error.localizedDescription}
+        }
+        root=chosen
+        storageScope=scope
         super.init()
+        externalLibrary=scope != nil
+        if let renewedRecord,let data=try? JSONEncoder().encode(renewedRecord){UserDefaults.standard.set(data,forKey:IndependentLibrary.key)}
         do {
-            try fm.createDirectory(at:root,withIntermediateDirectories:true)
-            // Do not upload private media in automatic device cloud backups.
-            var u=root;var v=URLResourceValues();v.isExcludedFromBackup=true;try? u.setResourceValues(v)
-            if fm.fileExists(atPath:metadataURL.path) { state=try JSONDecoder().decode(LibraryState.self,from:Data(contentsOf:metadataURL)) }
+            if let startupError{throw ImportError(startupError)}
+            if externalLibrary {state=try IndependentLibrary.read(root)}
+            else {
+                try fm.createDirectory(at:root,withIntermediateDirectories:true)
+                // Exclude only the app-internal private root from device backups.
+                var u=root;var v=URLResourceValues();v.isExcludedFromBackup=true;try? u.setResourceValues(v)
+                if fm.fileExists(atPath:metadataURL.path){state=try JSONDecoder().decode(LibraryState.self,from:Data(contentsOf:metadataURL))}
+            }
             elapsed=state.position
             duration=current?.duration ?? 0
-        } catch {storageReadable=false;alert="保存データを読み込めません。既存データは上書きしません: "+error.localizedDescription}
+        } catch {storageReadable=false;storageProblem="保存データを読み込めません。既存データは上書きしません: "+error.localizedDescription}
         installRemote()
         NotificationCenter.default.addObserver(self,selector:#selector(interruption(_:)),name:AVAudioSession.interruptionNotification,object:nil)
         NotificationCenter.default.addObserver(self,selector:#selector(routeChange(_:)),name:AVAudioSession.routeChangeNotification,object:nil)
         ticker=Timer.scheduledTimer(withTimeInterval:0.4,repeats:true){[weak self]_ in Task{@MainActor in self?.tick()}}
+        if storageReadable {transcription.configure(root:root){[weak self] id in
+            guard let self, let f=self.file(id), f.kind == .audio, self.storageReadable else{return nil}
+            return TranscriptSource(id:f.id,digest:f.digest,fileName:f.name,relativePath:f.path,
+                                    workTitle:self.work(f.workID)?.title ?? "",url:self.url(f))
+        }}
         repairImportedPaths()
+    }
+    var storageBlocked:Bool{!storageReadable || storageMoving || restartRequired}
+    var canChooseStorage:Bool{!storageMoving && !restartRequired && !importing && transcription.activeID == nil && !repairRunning}
+    func applicationForeground(_ active:Bool){
+        appForeground=active
+        transcription.setForeground(active && !storageBlocked)
+        if !active && !storageBlocked{save()}
+    }
+    func chooseLibraryFolder(_ selected:URL){
+        guard canChooseStorage else{alert="取り込み・文字起こし・修復が終わってから変更してください。";return}
+        guard selected.startAccessingSecurityScopedResource() else{alert="保存フォルダへのアクセスが許可されませんでした。";return}
+        let (target,child)=IndependentLibrary.target(selected)
+        do {
+            let ownHome=URL(fileURLWithPath:NSHomeDirectory(),isDirectory:true).standardizedFileURL.resolvingSymlinksInPath().path
+            let selectedPath=selected.standardizedFileURL.resolvingSymlinksInPath().path
+            guard selectedPath != ownHome,!selectedPath.hasPrefix(ownHome+"/") else{
+                throw ImportError("LOOP自身のフォルダは選べません。「このiPhone内」の別の保存先を選んでください。")
+            }
+            let bookmark=try selected.bookmarkData(options:.minimalBookmark,includingResourceValuesForKeys:nil,relativeTo:nil)
+            let record=LibraryLocationRecord(bookmark:bookmark,inChildFolder:child)
+            let recordData=try JSONEncoder().encode(record)
+            if IndependentLibrary.hasMarker(target){
+                _=try IndependentLibrary.read(target)
+                if storageReadable{pause();try persist()}
+                transcription.setForeground(false);player?.stop();player=nil;playing=false
+                UserDefaults.standard.set(recordData,forKey:IndependentLibrary.key)
+                restartRequired=true
+                selected.stopAccessingSecurityScopedResource()
+                return
+            }
+            guard storageReadable else{throw ImportError("以前のLOOP Dataフォルダを選んでください。空のフォルダは新規作成しません。")}
+            guard !fm.fileExists(atPath:target.path) else{throw ImportError("LOOP Dataという別のフォルダがあります。別の親フォルダを選んでください。")}
+            pause();try persist()
+            transcription.setForeground(false);player?.stop();player=nil;playing=false
+            storageMoving=true;migrationProgress=0;migrationMessage="移行準備中"
+            let ctl=ImportControl{[weak self] value,message in
+                Task{@MainActor in self?.migrationProgress=value;self?.migrationMessage=message}
+            }
+            migrationControl=ctl
+            let snapshot=state,source=root
+            Task {
+                defer{selected.stopAccessingSecurityScopedResource();storageMoving=false;migrationControl=nil}
+                do {
+                    try await Task.detached(priority:.userInitiated){
+                        try IndependentLibrary.copyLibrary(source:source,to:target,state:snapshot,control:ctl)
+                    }.value
+                    UserDefaults.standard.set(recordData,forKey:IndependentLibrary.key)
+                    restartRequired=true
+                }catch{
+                    alert="移行できませんでした。元のライブラリは残っています。 "+error.localizedDescription
+                    transcription.setForeground(appForeground && storageReadable)
+                }
+            }
+        }catch{selected.stopAccessingSecurityScopedResource();alert=error.localizedDescription}
+    }
+    func cancelMigration(){migrationControl?.cancel()}
+    func reopenInternalLibrary(){
+        guard canChooseStorage else{return}
+        // Recovery only: neither external nor internal data is deleted.
+        if storageReadable{pause();save()}
+        transcription.setForeground(false);player?.stop();player=nil;playing=false
+        UserDefaults.standard.removeObject(forKey:IndependentLibrary.key)
+        restartRequired=true
     }
     var current:MediaFile? { guard let i=state.queue.currentIndex else{return nil};return file(state.queue.entries[i].trackID) }
     func file(_ id:UUID)->MediaFile? { state.files.first{$0.id==id} }
@@ -56,7 +169,9 @@ import ImageIO
             return assets.contains{!fm.fileExists(atPath:url($0).path)} ? (w,assets):nil
         }
         guard !snapshots.isEmpty else{return}
+        repairRunning=true
         Task {
+            defer{repairRunning=false}
             var changed=false
             for (w,assets) in snapshots {
                 let folder=root.appendingPathComponent(w.id.uuidString,isDirectory:true)
@@ -85,34 +200,42 @@ import ImageIO
     func bytes(_ id:UUID)->Int64 {state.files.filter{$0.workID==id}.reduce(0){$0+$1.bytes}}
     var totalBytes:Int64{state.files.reduce(0){$0+$1.bytes}}
     func persist() throws {
-        guard storageReadable else{throw ImportError("既存の保存データが読み込めないため、書き込みを停止しています")}
+        guard !storageBlocked else{throw ImportError("保存データの書き込みを停止しています")}
         state.position=elapsed
         let data=try JSONEncoder().encode(state)
         try data.write(to:metadataURL,options:.atomic)
     }
-    func save(){do{try persist()}catch{alert="保存できません: "+error.localizedDescription}}
-    func startImport(_ urls:[URL]) {
-        guard !urls.isEmpty else{return}
-        guard storageReadable else{alert="保存データが読み込めないため、取り込みを停止しています";return}
-        guard !importing else{alert="取り込み中です。完了後にもう一度選択してください。";return}
+    func save(){guard !storageBlocked else{return};do{try persist()}catch{alert="保存できません: "+error.localizedDescription}}
+    func startImport(_ urls:[URL], deleteArchiveOnSuccess:Bool=true,
+                     completion:((Bool)->Void)?=nil) {
+        guard !urls.isEmpty else{completion?(false);return}
+        guard !storageBlocked else{alert="保存先を確認してください。";completion?(false);return}
+        guard !importing else{alert="取り込み中です。完了後にもう一度選択してください。";completion?(false);return}
         importing=true;importProgress=0;importMessage="準備中"
         let ctl=ImportControl{[weak self] p,m in Task{@MainActor in self?.importProgress=p;self?.importMessage=m}}
         control=ctl
         Task {
             var notices:[String]=[]
+            var processed=0
             for u in urls {
                 if ctl.cancelled {break}
                 do {
                     let r=try await Task.detached(priority:.userInitiated){[root] in try Importer.prepare(u,root:root,control:ctl)}.value
                     if ctl.cancelled {try? fm.removeItem(at:r.staging);break}
                     let duplicate=state.works.contains { w in
-                        let oldFiles=state.files.filter{$0.workID==w.id}.map{$0.path+"\u{0}"+$0.digest}.sorted()
+                        let existing=state.files.filter{$0.workID==w.id}
+                        let oldFiles=existing.map{$0.path+"\u{0}"+$0.digest}.sorted()
                         let newFiles=r.files.map{$0.path+"\u{0}"+$0.digest}.sorted()
-                        return oldFiles==newFiles
+                        guard oldFiles==newFiles else{return false}
+                        // Do not discard a new download when a prior registration
+                        // has missing or moved audio on disk.
+                        let folder=root.appendingPathComponent(w.id.uuidString,isDirectory:true)
+                        return (try? Importer.verifyStoredFiles(folder,files:existing)) != nil
                     }
                     if duplicate {
                         try? fm.removeItem(at:r.staging)
                         notices.append(r.work.title+"：登録済み")
+                        processed += 1
                         // Duplicate archives are retained: a copy may be valuable if the prior work was edited.
                         continue
                     }
@@ -126,7 +249,8 @@ import ImageIO
                         state.works.append(r.work);state.files += r.files
                         try persist()
                     }catch{state=old;try? fm.removeItem(at:final);throw error}
-                    if r.isArchive {
+                    processed += 1
+                    if r.isArchive && deleteArchiveOnSuccess {
                         importMessage="登録完了・元ファイルを確認中"
                         let deleted=await Task.detached{Importer.deleteOriginal(r.original,expectedDigest:r.work.sourceDigest)}.value
                         if !deleted {notices.append(r.work.title+"：元ファイルは権限等により残っています")}
@@ -136,6 +260,7 @@ import ImageIO
             importing=false;control=nil;importProgress=1
             if ctl.cancelled{notices.append("取り込みをキャンセルしました")}
             if !notices.isEmpty{alert=notices.joined(separator:"\n")}
+            completion?(processed == urls.count)
         }
     }
     func cancelImport(){control?.cancel()}
@@ -145,28 +270,44 @@ import ImageIO
         if state.history.count>10{state.history=Array(state.history.prefix(10))}
         save()
     }
-    func play(_ ids:[UUID]){
+    func hideMiniPlayer(){
+        guard !playing else{return}
+        miniPlayerHidden=true;UserDefaults.standard.set(true,forKey:"loop.mini.hidden")
+    }
+    func revealMiniPlayer(){
+        miniPlayerHidden=false;UserDefaults.standard.set(false,forKey:"loop.mini.hidden")
+    }
+    func play(_ ids:[UUID],ordered:Bool=false){
+        guard !storageBlocked else{return}
         let valid=ids.filter{file($0)?.kind == .audio}
         guard !valid.isEmpty else{return}
+        if ordered {
+            state.queue.shuffle=false
+            if state.queue.repeatMode == .one {state.queue.repeatMode = .off}
+        }
         state.queue.replace(valid);elapsed=0
         loadCurrent(autoPlay:true,position:0)
         recordHistory()
     }
     func add(_ ids:[UUID],next:Bool=false){
+        guard !storageBlocked else{return}
         let valid=ids.filter{file($0)?.kind == .audio}
         state.queue.add(valid,next:next);save()
     }
     func selectQueue(_ id:UUID){
+        guard !storageBlocked else{return}
         guard state.queue.entries.contains(where:{$0.id==id})else{return}
         state.queue.currentID=id;loadCurrent(autoPlay:true,position:0);save()
     }
     func restoreHistory(_ h:HistoryItem){
+        guard !storageBlocked else{return}
         state.queue=h.queue
         state.queue.entries.removeAll{file($0.trackID)==nil}
         if state.queue.currentIndex==nil{state.queue.currentID=state.queue.entries.first?.id}
         loadCurrent(autoPlay:true,position:h.position);recordHistory()
     }
     func loadCurrent(autoPlay:Bool,position:Double){
+        guard !storageBlocked else{return}
         restoreAttempted=true
         player?.stop();player=nil;playing=false
         guard let f=current else{elapsed=0;duration=0;nowPlaying();return}
@@ -178,7 +319,7 @@ import ImageIO
             player=p;duration=p.duration
             p.currentTime=min(max(0,position),max(0,p.duration-0.05));elapsed=p.currentTime
             if let j=state.files.firstIndex(where:{$0.id==f.id}){state.files[j].duration=duration}
-            if autoPlay{playing=p.play();if playing{countPlay(f.id)}}
+            if autoPlay{playing=p.play();if playing{revealMiniPlayer();countPlay(f.id);transcription.playbackStarted(f.id)}}
             nowPlaying();save()
         }catch{
             let e=error as NSError
@@ -189,29 +330,35 @@ import ImageIO
     }
     func countPlay(_ id:UUID){if let i=state.files.firstIndex(where:{$0.id==id}){state.files[i].playCount+=1}}
     func toggle(){
+        guard !storageBlocked else{return}
         if playing{pause();return}
         guard current != nil else{return}
         if player==nil || !restoreAttempted {loadCurrent(autoPlay:true,position:elapsed);return}
         do{try AVAudioSession.sharedInstance().setCategory(.playback);try AVAudioSession.sharedInstance().setActive(true)
             if let p=player {if p.currentTime>=p.duration-0.05{p.currentTime=0};playing=p.play()}
+            if playing,let id=current?.id{revealMiniPlayer();transcription.playbackStarted(id)}
             nowPlaying();save()
         }catch{alert=error.localizedDescription}
     }
-    func pause(){player?.pause();playing=false;elapsed=player?.currentTime ?? elapsed;if let id=current?.id,let i=state.files.firstIndex(where:{$0.id==id}){state.files[i].position=elapsed};nowPlaying();save()}
+    func pause(){guard !storageBlocked else{return};player?.pause();playing=false;elapsed=player?.currentTime ?? elapsed;if let id=current?.id,let i=state.files.firstIndex(where:{$0.id==id}){state.files[i].position=elapsed};nowPlaying();save()}
     func seek(_ t:Double){
+        guard !storageBlocked else{return}
         if player==nil && current != nil{loadCurrent(autoPlay:false,position:t)}
         elapsed=max(0,min(t,duration));player?.currentTime=elapsed;nowPlaying();save()
     }
     func skip(_ n:Double){seek(elapsed+n)}
     func next(automatic:Bool=false){
+        guard !storageBlocked else{return}
         if state.queue.next(automatic:automatic) != nil{loadCurrent(autoPlay:true,position:0)}
         else{player?.stop();playing=false;elapsed=duration;nowPlaying();save()}
     }
     func previous(){
+        guard !storageBlocked else{return}
         if elapsed>3{seek(0)}
         else if state.queue.previous() != nil{loadCurrent(autoPlay:true,position:0)}
     }
     func removeQueue(_ id:UUID){
+        guard !storageBlocked else{return}
         guard let i=state.queue.entries.firstIndex(where:{$0.id==id})else{return}
         let wasCurrent=state.queue.currentID==id, wasPlaying=playing
         state.queue.entries.remove(at:i)
@@ -222,6 +369,7 @@ import ImageIO
     func cycleRepeat(){state.queue.repeatMode=RepeatMode(rawValue:(state.queue.repeatMode.rawValue+1)%3) ?? .off;save()}
     func toggleShuffle(){state.queue.shuffle.toggle();state.queue.visited=[];save()}
     func tick(){
+        guard !storageBlocked else{return}
         if let p=player,playing{elapsed=p.currentTime
             if Int(elapsed)/5 != lastSaved{
                 lastSaved=Int(elapsed)/5
@@ -320,6 +468,7 @@ import ImageIO
         var removed=Set<UUID>()
         for f in state.files where set.contains(f.id){do{try fm.removeItem(at:url(f));removed.insert(f.id)}catch{alert=error.localizedDescription}}
         state.files.removeAll{removed.contains($0.id)}
+        transcription.removeResults(for:removed)
         for i in state.works.indices {if let id=state.works[i].coverID,removed.contains(id){state.works[i].coverID=nil}}
         for i in state.playlists.indices{state.playlists[i].trackIDs.removeAll{removed.contains($0)}}
         state.queue.entries.removeAll{removed.contains($0.trackID)}
@@ -353,6 +502,7 @@ import ImageIO
             }
         }
         state.files.removeAll{$0.workID==wid}
+        transcription.removeResults(for:removed)
         state.works.removeAll{$0.id==wid}
         for i in state.works.indices {
             if let id=state.works[i].coverID,removed.contains(id){state.works[i].coverID=nil}
@@ -382,5 +532,518 @@ import ImageIO
 extension LoopStore: AVAudioPlayerDelegate {
     nonisolated func audioPlayerDidFinishPlaying(_ player:AVAudioPlayer,successfully flag:Bool){
         Task{@MainActor [weak self] in guard let self=self,self.player === player else{return};if flag{self.next(automatic:true)}else{self.pause();self.alert="再生が中断されました"}}
+    }
+}
+
+// MARK: - Local speech-to-text (iOS 26+, no server recognition)
+
+struct TranscriptSource: Sendable {
+    let id: UUID
+    let digest: String
+    let fileName: String
+    let relativePath: String
+    let workTitle: String
+    let url: URL
+}
+
+struct TranscriptSegment: Codable, Sendable {
+    let start: Double
+    let end: Double
+    let text: String
+}
+
+struct TranscriptOutput: Sendable {
+    let duration: Double
+    let segments: [TranscriptSegment]
+}
+
+struct TranscriptDocument: Codable {
+    var schemaVersion = 1
+    var fileID: UUID
+    var sourceDigest: String
+    var fileName: String
+    var relativePath: String
+    var workTitle: String
+    var durationSeconds: Double
+    var language: String
+    var createdAt: String
+    var segments: [TranscriptSegment]
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case fileID = "file_id"
+        case sourceDigest = "source_sha256"
+        case fileName = "file_name"
+        case relativePath = "relative_path"
+        case workTitle = "work_title"
+        case durationSeconds = "duration_seconds"
+        case language
+        case createdAt = "created_at"
+        case segments
+    }
+
+    func data() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return try encoder.encode(self)
+    }
+}
+
+enum TranscriptEngine {
+    static var available: Bool {
+        #if compiler(>=6.2) && canImport(Speech)
+        if #available(iOS 26.0, *) { return SpeechTranscriber.isAvailable }
+        #endif
+        return false
+    }
+
+    static func process(_ source: TranscriptSource,
+                        report: @escaping @Sendable (Double?, String) -> Void) async throws -> TranscriptOutput {
+        #if compiler(>=6.2) && canImport(Speech)
+        if #available(iOS 26.0, *) {
+            return try await analyze(source, report: report)
+        }
+        #endif
+        throw ImportError("文字起こしは対応するiOS 26以降の端末と新しいXcodeでビルドしたアプリが必要です。")
+    }
+
+    #if compiler(>=6.2) && canImport(Speech)
+    @available(iOS 26.0, *)
+    private static func analyze(_ source: TranscriptSource,
+                                report: @escaping @Sendable (Double?, String) -> Void) async throws -> TranscriptOutput {
+        try Task.checkCancellation()
+        guard SpeechTranscriber.isAvailable else {throw ImportError("この端末は音声認識モデルに対応していません。")}
+        guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "ja_JP"))
+        else {throw ImportError("この端末で日本語の文字起こしを利用できません。")}
+        let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [],
+                                             reportingOptions: [], attributeOptions: [.audioTimeRange])
+        report(nil,"日本語モデルを確認中")
+        if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+            report(nil,"日本語モデルをダウンロード中")
+            try await request.downloadAndInstall()
+        }
+        try Task.checkCancellation()
+        // A local file is read directly; no microphone or legacy/server recognizer.
+        let audio = try AVAudioFile(forReading: source.url)
+        let duration = Double(audio.length) / audio.processingFormat.sampleRate
+        guard duration.isFinite, duration > 0 else {throw ImportError("音声の長さを取得できません。")}
+        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        report(0,"文字起こし中")
+        return try await withTaskCancellationHandler(operation: {
+            async let collected = collect(transcriber, duration: duration, report: report)
+            do {
+                guard let last = try await analyzer.analyzeSequence(from: audio)
+                else {throw ImportError("音声データが空です。")}
+                try Task.checkCancellation()
+                try await analyzer.finalizeAndFinish(through: last)
+                let segments = try await collected
+                try Task.checkCancellation()
+                return TranscriptOutput(duration: duration, segments: segments)
+            } catch {
+                await analyzer.cancelAndFinishNow()
+                throw error
+            }
+        }, onCancel: {
+            Task { await analyzer.cancelAndFinishNow() }
+        })
+    }
+
+    @available(iOS 26.0, *)
+    private static func collect(_ transcriber: SpeechTranscriber, duration: Double,
+                                report: @escaping @Sendable (Double?, String) -> Void) async throws -> [TranscriptSegment] {
+        var segments: [TranscriptSegment] = []
+        var furthest: Double = 0
+        for try await result in transcriber.results {
+            try Task.checkCancellation()
+            guard result.isFinal else {continue}
+            let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+            let start = result.range.start.seconds
+            let end = CMTimeRangeGetEnd(result.range).seconds
+            // Do not invent timestamps if the recognition engine supplies an invalid range.
+            guard start.isFinite, end.isFinite, end > start else {continue}
+            let a = min(duration, max(0, start))
+            let b = min(duration, max(a, end))
+            if !text.isEmpty, b > a {
+                segments.append(TranscriptSegment(start: a, end: b, text: text))
+            }
+            furthest = max(furthest, b)
+            report(min(0.99, furthest/duration),"文字起こし中")
+        }
+        return segments.sorted { $0.start == $1.start ? $0.end < $1.end : $0.start < $1.start }
+    }
+    #endif
+}
+
+struct TranscriptExportBatch: Identifiable {
+    let id = UUID()
+    let folder: URL
+    let files: [URL]
+}
+
+@MainActor final class LoopTranscriptionManager: ObservableObject {
+    @Published private(set) var automatic = UserDefaults.standard.bool(forKey: "loop.transcription.auto")
+    @Published private(set) var pending: [UUID] = []
+    @Published private(set) var completed: Set<UUID> = []
+    @Published private(set) var failures: [UUID: String] = [:]
+    @Published private(set) var activeID: UUID?
+    @Published private(set) var activeName = ""
+    @Published private(set) var progress: Double?
+    @Published private(set) var phase = ""
+    @Published private(set) var storageError: String?
+
+    private var directory: URL?
+    private var resolve: ((UUID) -> TranscriptSource?)?
+    private var foreground = false
+    private var worker: Task<TranscriptOutput, Error>?
+    private var token: UUID?
+    private let fm = FileManager.default
+
+    var available: Bool { TranscriptEngine.available && storageError == nil && directory != nil }
+
+    func configure(root: URL, resolve: @escaping (UUID) -> TranscriptSource?) {
+        guard directory == nil else {return}
+        self.resolve = resolve
+        let location = root.appendingPathComponent(".transcripts", isDirectory: true)
+        do {
+            try fm.createDirectory(at: location, withIntermediateDirectories: true)
+            directory = location
+            let settingURL=location.appendingPathComponent("settings.json")
+            if let data=try? Data(contentsOf:settingURL),let value=try? JSONDecoder().decode(Bool.self,from:data){automatic=value}
+            setAutomatic(automatic)
+            let files = try fm.contentsOfDirectory(at: location, includingPropertiesForKeys: nil)
+            completed = Set(files.compactMap { u -> UUID? in
+                guard u.pathExtension == "json" else {return nil}
+                return UUID(uuidString: u.deletingPathExtension().lastPathComponent)
+            })
+            if let data = try? Data(contentsOf: queueURL),
+               let restored = try? JSONDecoder().decode([UUID].self, from: data) {
+                var seen = Set<UUID>()
+                pending = restored.filter { resolve($0) != nil && seen.insert($0).inserted && !hasValidRecord($0) }
+            }
+            saveQueue()
+        } catch {
+            storageError = error.localizedDescription
+            directory = nil
+        }
+    }
+
+    private var queueURL: URL {
+        // Only called when configure has successfully set directory.
+        directory!.appendingPathComponent("pending.json")
+    }
+
+    private func resultURL(_ id: UUID) -> URL? {
+        directory?.appendingPathComponent(id.uuidString + ".json", isDirectory: false)
+    }
+
+    private func read(_ id: UUID) -> TranscriptDocument? {
+        guard let url = resultURL(id), let data = try? Data(contentsOf: url) else {return nil}
+        return try? JSONDecoder().decode(TranscriptDocument.self, from: data)
+    }
+
+    private func hasValidRecord(_ id: UUID) -> Bool {
+        guard let source = resolve?(id), let record = read(id) else {return false}
+        return record.fileID == id && record.sourceDigest == source.digest
+    }
+
+    private func saveQueue() {
+        guard directory != nil else {return}
+        do {try JSONEncoder().encode(pending).write(to: queueURL, options: .atomic)}
+        catch {storageError = "解析キューを保存できません: " + error.localizedDescription}
+    }
+
+    func setForeground(_ active: Bool) {
+        foreground = active
+        if active {startNext()}
+        // OS may suspend an active job in the background. Its ID stays on disk
+        // until completion; a new launch retries that full file, not a partial JSON.
+    }
+
+    func setAutomatic(_ enabled: Bool) {
+        automatic = enabled
+        UserDefaults.standard.set(enabled, forKey: "loop.transcription.auto")
+        if let directory {
+            do {try JSONEncoder().encode(enabled).write(to:directory.appendingPathComponent("settings.json"),options:.atomic)}
+            catch {storageError="文字起こし設定を保存できません: "+error.localizedDescription}
+        }
+    }
+
+    func playbackStarted(_ id: UUID) {
+        guard automatic else {return}
+        enqueue([id], manual: false)
+    }
+
+    func enqueue(_ ids: [UUID], manual: Bool = true) {
+        guard available else {return}
+        for id in ids {
+            guard resolve?(id) != nil, !pending.contains(id), activeID != id else {continue}
+            if completed.contains(id) {
+                if hasValidRecord(id) {continue}
+                completed.remove(id)
+            }
+            // Avoid repeating an error on every loop. Manual retry remains available.
+            if failures[id] != nil && !manual {continue}
+            failures[id] = nil
+            pending.append(id)
+        }
+        saveQueue()
+        startNext()
+    }
+
+    func stopAll() {
+        pending.removeAll()
+        worker?.cancel()
+        saveQueue()
+    }
+
+    func removeResults(for ids: Set<UUID>) {
+        guard !ids.isEmpty else {return}
+        pending.removeAll { ids.contains($0) }
+        if let activeID, ids.contains(activeID) {worker?.cancel()}
+        for id in ids {
+            if let u = resultURL(id), fm.fileExists(atPath: u.path) {
+                do {try fm.removeItem(at: u)}
+                catch {storageError = "文字起こしの削除に失敗: " + error.localizedDescription}
+            }
+            completed.remove(id)
+            failures[id] = nil
+        }
+        saveQueue()
+    }
+
+    func status(_ id: UUID) -> String {
+        if completed.contains(id) {return "完了"}
+        if activeID == id {return phase.isEmpty ? "処理中" : phase}
+        if pending.contains(id) {return "待機中"}
+        if failures[id] != nil {return "失敗・再試行可能"}
+        return "未処理"
+    }
+
+    private func startNext() {
+        guard foreground, available, worker == nil else {return}
+        while let id = pending.first {
+            guard let source = resolve?(id) else {pending.removeFirst();continue}
+            if hasValidRecord(id) {completed.insert(id);pending.removeFirst();continue}
+            completed.remove(id)
+            let jobToken = UUID()
+            token = jobToken
+            activeID = id
+            activeName = source.fileName
+            progress = nil
+            phase = "準備中"
+            saveQueue()
+            let report: @Sendable (Double?, String) -> Void = { [weak self] value,message in
+                Task { @MainActor [weak self] in
+                    guard let self, self.token == jobToken else {return}
+                    self.progress = value
+                    self.phase = message
+                }
+            }
+            let task = Task.detached(priority: .utility) {
+                try await TranscriptEngine.process(source, report: report)
+            }
+            worker = task
+            Task { [weak self] in
+                do {
+                    let output = try await task.value
+                    guard let self, self.token == jobToken else {return}
+                    // The file might have been renamed, moved or removed while reading.
+                    if self.pending.contains(id), let current = self.resolve?(id),
+                       current.digest == source.digest, let destination = self.resultURL(id) {
+                        let record = TranscriptDocument(fileID: id, sourceDigest: current.digest,
+                            fileName: current.fileName, relativePath: current.relativePath,
+                            workTitle: current.workTitle, durationSeconds: output.duration,
+                            language: "ja-JP", createdAt: ISO8601DateFormatter().string(from: Date()),
+                            segments: output.segments)
+                        try record.data().write(to: destination, options: .atomic)
+                        self.completed.insert(id)
+                    }
+                    self.finish(id, token: jobToken)
+                } catch {
+                    guard let self, self.token == jobToken else {return}
+                    if self.pending.contains(id), !(error is CancellationError) {
+                        self.failures[id] = error.localizedDescription
+                    }
+                    self.finish(id, token: jobToken)
+                }
+            }
+            return
+        }
+        saveQueue()
+    }
+
+    private func finish(_ id: UUID, token: UUID) {
+        guard self.token == token else {return}
+        pending.removeAll { $0 == id }
+        activeID = nil
+        activeName = ""
+        progress = nil
+        phase = ""
+        worker = nil
+        self.token = nil
+        saveQueue()
+        startNext()
+    }
+
+    // Export readable names, but keep a separate file for same-name tracks in different folders.
+    func export(_ ids: [UUID]) throws -> TranscriptExportBatch {
+        let batch = fm.temporaryDirectory.appendingPathComponent("LOOP-JSON-" + UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: batch, withIntermediateDirectories: true)
+        var exported: [URL] = []
+        var names = Set<String>()
+        do {
+            for id in ids {
+                guard let source = resolve?(id), var record = read(id),
+                      record.fileID == id, record.sourceDigest == source.digest else {continue}
+                record.fileName = source.fileName
+                record.relativePath = source.relativePath
+                record.workTitle = source.workTitle
+                var stem = ""
+                for c in source.fileName {
+                    if (stem + String(c)).utf8.count > 160 {break}
+                    stem.append(c)
+                }
+                if stem.isEmpty {stem = "audio"}
+                var name = stem + ".json"
+                if !names.insert(name.lowercased()).inserted {
+                    name = stem + "-" + id.uuidString + ".json"
+                    guard names.insert(name.lowercased()).inserted else {continue}
+                }
+                let url = batch.appendingPathComponent(name, isDirectory: false)
+                try record.data().write(to: url, options: .atomic)
+                exported.append(url)
+            }
+            guard !exported.isEmpty else {throw ImportError("書き出せる文字起こし結果がありません。")}
+            return TranscriptExportBatch(folder: batch, files: exported)
+        } catch {
+            try? fm.removeItem(at: batch)
+            throw error
+        }
+    }
+}
+
+// MARK: - Independent, user-selected library storage
+
+struct LibraryLocationRecord: Codable, Sendable {
+    let bookmark: Data
+    let inChildFolder: Bool
+}
+
+enum IndependentLibrary {
+    static let key="loop.independent.library.v1"
+    static let childName="LOOP Data"
+    static let markerName=".loop-library-v1"
+    static let marker=Data("LOOP independent library v1".utf8)
+    static let fm=FileManager.default
+
+    static func hasMarker(_ folder:URL)->Bool {
+        (try? Data(contentsOf:folder.appendingPathComponent(markerName))) == marker
+    }
+    static func pathIsSafe(_ path:String)->Bool {
+        !path.isEmpty && !path.contains("\\") && !path.contains("\0") &&
+        path.split(separator:"/",omittingEmptySubsequences:false).allSatisfy{!$0.isEmpty && $0 != "." && $0 != ".."}
+    }
+    static func checkState(_ state:LibraryState,root:URL)throws {
+        let ids=Set(state.works.map(\.id))
+        guard ids.count==state.works.count,Set(state.files.map(\.id)).count==state.files.count else{
+            throw ImportError("ライブラリのIDが重複しています。")
+        }
+        for w in state.works {
+            guard w.folders.allSatisfy(pathIsSafe) else{throw ImportError("フォルダ情報が無効です。")}
+            try checkInside(root.appendingPathComponent(w.id.uuidString),root:root)
+        }
+        for f in state.files {
+            guard ids.contains(f.workID),pathIsSafe(f.path),f.bytes>=0 else{throw ImportError("音声の保存先情報が無効です。")}
+            try checkInside(root.appendingPathComponent(f.workID.uuidString).appendingPathComponent(f.path),root:root)
+        }
+    }
+    static func checkInside(_ item:URL,root:URL)throws {
+        let a=root.standardizedFileURL.resolvingSymlinksInPath().path
+        let b=item.standardizedFileURL.resolvingSymlinksInPath().path
+        guard b.hasPrefix(a+"/") else{throw ImportError("ライブラリ外への参照が含まれています。")}
+    }
+    static func read(_ root:URL)throws -> LibraryState {
+        guard hasMarker(root) else{throw ImportError("LOOP Dataフォルダを確認できません。")}
+        let state=try JSONDecoder().decode(LibraryState.self,from:Data(contentsOf:root.appendingPathComponent("library.json")))
+        try checkState(state,root:root)
+        return state
+    }
+    static func target(_ selection:URL)->(URL,Bool) {
+        hasMarker(selection) ? (selection,false):(selection.appendingPathComponent(childName,isDirectory:true),true)
+    }
+    static func copyLibrary(source:URL,to target:URL,state:LibraryState,
+                            control:ImportControl)throws {
+        guard !fm.fileExists(atPath:target.path) else{throw ImportError("保存先に同じ名前のフォルダがあります。上書きはしません。")}
+        let a=source.standardizedFileURL.resolvingSymlinksInPath().path
+        let b=target.standardizedFileURL.resolvingSymlinksInPath().path
+        guard a != b,!b.hasPrefix(a+"/"),!a.hasPrefix(b+"/") else{
+            throw ImportError("現在のライブラリとは別のフォルダを選択してください。")
+        }
+        try checkState(state,root:source)
+        let stage=target.deletingLastPathComponent().appendingPathComponent(".loop-migration-"+UUID().uuidString,isDirectory:true)
+        try fm.createDirectory(at:stage,withIntermediateDirectories:false)
+        do {
+            let total=max(1,state.works.count)
+            for (i,w) in state.works.enumerated(){
+                try control.check()
+                control.update(0.8*Double(i)/Double(total),"作品をコピー・照合中 "+String(i+1)+"/"+String(total))
+                let name=w.id.uuidString
+                let original=source.appendingPathComponent(name,isDirectory:true)
+                let copied=stage.appendingPathComponent(name,isDirectory:true)
+                let files=state.files.filter{$0.workID==w.id}
+                // Every registered file must exist and have the same digest.
+                // Never commit a partial or incorrect library.
+                if fm.fileExists(atPath:original.path){
+                    try Importer.verifyStoredFiles(original,files:files)
+                    try Importer.copyTree(original,copied,control)
+                }else if files.isEmpty{
+                    try fm.createDirectory(at:copied,withIntermediateDirectories:false)
+                }else{throw ImportError("元の作品フォルダが見つかりません: "+w.title)}
+                try Importer.verifyStoredFiles(copied,files:files)
+                for f in files {
+                    let u=copied.appendingPathComponent(f.path)
+                    let digest=try Importer.digest(u,control:control)
+                    guard digest==f.digest else{
+                        throw ImportError("ファイルの照合に失敗: "+f.name)
+                    }
+                }
+            }
+            try control.check()
+            control.update(0.85,"文字起こしとプレイリストを保存中")
+            let transcript=source.appendingPathComponent(".transcripts",isDirectory:true)
+            if fm.fileExists(atPath:transcript.path){
+                let destination=stage.appendingPathComponent(".transcripts",isDirectory:true)
+                try Importer.copyTree(transcript,destination,control)
+                let a=try Importer.scanTree(transcript,control:control)
+                let z=try Importer.scanTree(destination,control:control)
+                let index=Dictionary(uniqueKeysWithValues:z.map{($0.path,$0)})
+                guard a.count==z.count else{throw ImportError("文字起こしフォルダの照合に失敗しました。")}
+                for item in a {
+                    guard let copy=index[item.path],copy.isDirectory==item.isDirectory,copy.bytes==item.bytes else{
+                        throw ImportError("文字起こしファイルの照合に失敗しました。")
+                    }
+                    if !item.isDirectory {
+                        let originalDigest=try Importer.digest(item.url,control:control)
+                        let copyDigest=try Importer.digest(copy.url,control:control)
+                        guard originalDigest==copyDigest else{
+                            throw ImportError("文字起こしファイルが一致しません。")
+                        }
+                    }
+                }
+            }
+            let data=try JSONEncoder().encode(state)
+            try data.write(to:stage.appendingPathComponent("library.json"),options:.atomic)
+            try marker.write(to:stage.appendingPathComponent(markerName),options:.atomic)
+            _=try read(stage)
+            try control.check()
+            guard !fm.fileExists(atPath:target.path) else{throw ImportError("保存先が使用されています。")}
+            try fm.moveItem(at:stage,to:target)
+            // The source remains untouched even after successful copy.
+            _=try read(target)
+            control.update(1,"移行完了")
+        }catch{
+            try? fm.removeItem(at:stage)
+            throw error
+        }
     }
 }

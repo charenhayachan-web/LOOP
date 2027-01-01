@@ -3,8 +3,9 @@ import UIKit
 
 enum SortChoice:String,CaseIterable {case name="名前",added="追加日",count="再生回数",size="容量"}
 enum FilterChoice:String,CaseIterable {case all="すべて",favorite="お気に入り",unplayed="未再生"}
-struct LibraryView:View {
+@MainActor struct LibraryView:View {
     @EnvironmentObject var s:LoopStore
+    @State private var dlsiteMode=false
     @State private var search=""
     @State private var sort=SortChoice.added
     @State private var filter=FilterChoice.all
@@ -33,6 +34,16 @@ struct LibraryView:View {
         return a
     }
     var body:some View{
+        VStack(spacing:0){
+            Picker("ライブラリ",selection:$dlsiteMode){
+                Text("端末内").tag(false)
+                Text("DLsite").tag(true)
+            }.pickerStyle(.segmented).padding(.horizontal,16).padding(.top,6)
+            if dlsiteMode {LOOPDLsiteLibraryView()}
+            else{localContent}
+        }.background(.black).navigationTitle("ライブラリ")
+    }
+    private var localContent:some View{
         ScrollView{
             VStack(alignment:.leading,spacing:16){
                 Picker("表示",selection:$s.state.folderMode){Text("作品").tag(false);Text("フォルダ").tag(true)}.pickerStyle(.segmented).onChange(of:s.state.folderMode){_,_ in s.save()}
@@ -67,15 +78,23 @@ struct LibraryView:View {
                         Button{s.play([f.id])}label:{FileRow(file:f,subtitle:s.work(f.workID)?.title ?? "")}.buttonStyle(.plain)
                     }
                 }
-            }.padding(16)
-        }.navigationTitle("ライブラリ").searchable(text:$search,prompt:"作品、ファイル、タグ")
-        .toolbar{
-            ToolbarItem(placement:.topBarLeading){Button{showSelection=true}label:{Image(systemName:"checklist").accessibilityLabel("音声を複数選択")}}
-            ToolbarItem(placement:.topBarTrailing){Menu{
+            }.padding(16).padding(.bottom,86)
+        }.overlay(alignment:.bottomTrailing){
+            Menu{
                 Button{folders=false;importing=true}label:{Label("ファイル・圧縮ファイル",systemImage:"doc.badge.plus")}
                 Button{folders=true;importing=true}label:{Label("フォルダを取り込む",systemImage:"folder.badge.plus")}
                 Button{name="";newWork=true}label:{Label("空の作品フォルダを作成",systemImage:"folder.badge.plus")}
-            }label:{Image(systemName:"plus.circle").font(.title2)}}
+            }label:{
+                Image(systemName:"plus").font(.system(size:26,weight:.medium))
+                    .foregroundStyle(.black).frame(width:58,height:58)
+                    .background(.white,in:Circle()).shadow(color:.black.opacity(0.35),radius:10,y:3)
+            }.accessibilityLabel("取り込む").padding(.trailing,18).padding(.bottom,14)
+        }.navigationTitle("ライブラリ").searchable(text:$search,prompt:"作品、ファイル、タグ")
+        .toolbar{
+            ToolbarItem(placement:.topBarLeading){Button{showSelection=true}label:{Image(systemName:"checklist").accessibilityLabel("音声を複数選択")}}
+            ToolbarItem(placement:.topBarTrailing){
+                if s.miniPlayerHidden && s.current != nil {Button{s.revealMiniPlayer()}label:{Image(systemName:"play.circle").font(.title2).accessibilityLabel("ミニプレイヤーを表示")}}
+            }
         }
         .sheet(isPresented:$importing){DocumentPicker(folders:folders){urls in importing=false;s.startImport(urls)}}
         .sheet(isPresented:$showSelection){SelectTracksView(initial:[])}
@@ -98,6 +117,7 @@ struct FileRow:View {
 }
 struct WorkView:View {
     @EnvironmentObject var s:LoopStore
+    @EnvironmentObject var t:LoopTranscriptionManager
     let workID:UUID
     var folderMode:Bool
     var folder:String=""
@@ -106,6 +126,7 @@ struct WorkView:View {
     @State private var manageMode=false
     @State private var managed=Set<UUID>()
     @State private var selectionSheet=false
+    @State private var transcriptSheet=false
     @State private var preview:MediaFile?
     @State private var input=""
     @State private var prompt:String?
@@ -132,9 +153,16 @@ struct WorkView:View {
                     HStack(spacing:15){CoverView(url:s.cover(w),size:100)
                         VStack(alignment:.leading,spacing:5){Text(w.title).font(.title3.bold());Text(byteText(s.bytes(w.id))).font(.caption).foregroundStyle(.secondary);if !w.tags.isEmpty{Text(w.tags.joined(separator:"  ·  ")).font(.caption).foregroundStyle(.secondary)}}
                     }
-                    HStack{Button{let ids=s.state.files.filter{$0.workID==workID && $0.kind == .audio}.sorted{natural($0.path,$1.path)}.map(\.id);s.play(ids)}label:{Label("全て再生",systemImage:"play.fill")}.buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
-                        Spacer();Button{s.toggleFavoriteWork(workID)}label:{Image(systemName:w.favorite ? "heart.fill":"heart").font(.title3)}
-                    }.buttonStyle(.borderless)
+                    HStack(spacing:8){
+                        Button{let ids=s.state.files.filter{$0.workID==workID && $0.kind == .audio}.sorted{natural($0.path,$1.path)}.map(\.id);s.play(ids)}label:{Label("全て再生",systemImage:"play.fill").lineLimit(1).minimumScaleFactor(0.72).frame(maxWidth:.infinity)}
+                            .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
+                            .disabled(s.state.files.filter{$0.workID==workID && $0.kind == .audio}.isEmpty)
+                        Button{selection=[];selectMode=false;manageMode=false;selectionSheet=true}label:{Label("選んで再生",systemImage:"checklist").lineLimit(1).minimumScaleFactor(0.72).frame(maxWidth:.infinity)}
+                            .buttonStyle(.bordered).tint(.white)
+                            .disabled(s.state.files.filter{$0.workID==workID && $0.kind == .audio}.isEmpty)
+                        Button{s.toggleFavoriteWork(workID)}label:{Image(systemName:w.favorite ? "heart.fill":"heart").font(.title3).frame(width:32,height:36)}
+                            .buttonStyle(.borderless).accessibilityLabel("お気に入り")
+                    }.font(.subheadline.weight(.medium))
                 }.listRowBackground(Color(white:0.08))
             }
             if folderMode && !folders.isEmpty {
@@ -172,11 +200,15 @@ struct WorkView:View {
                 Button(selectMode ? "選択モードを終了":"再生順を選択"){selectMode.toggle();manageMode=false;selection=[]}
                 Button(manageMode ? "管理モードを終了":"複数ファイルを管理"){manageMode.toggle();selectMode=false;managed=[]}
                 Button("音声をまとめて選択"){selection=audio.map(\.id);selectionSheet=true}
+                Button("文字起こし・JSON"){transcriptSheet=true}
                 Button("新規フォルダ"){ask("新規フォルダ","")}
                 if folder.isEmpty{Button("作品名変更"){ask("作品名",work?.title ?? "")};Button("タグを編集"){ask("作品タグ",work?.tags.joined(separator:",") ?? "")};Button("作品を削除",role:.destructive){fileTarget=nil;folderTarget=nil;managed=[];confirmDelete=true}}
             }label:{Image(systemName:"ellipsis.circle").font(.title3)}}
         }
-        .sheet(isPresented:$selectionSheet){SelectTracksView(initial:selection).onDisappear{selection=[];selectMode=false}}
+        .sheet(isPresented:$selectionSheet){SelectTracksView(initial:selection,scopeWorkID:workID).onDisappear{selection=[];selectMode=false}}
+        .sheet(isPresented:$transcriptSheet){
+            NavigationStack{TranscriptListView(workID:workID).toolbar{Button("閉じる"){transcriptSheet=false}}}
+        }
         .sheet(item:$preview){f in PreviewView(file:f)}
         .sheet(isPresented:$moveSheet){MoveDestinationView{wid,p in
             if let path=folderTarget{s.moveFolder(workID,path,to:wid,parent:p)}
@@ -224,6 +256,7 @@ struct WorkView:View {
             if f.kind == .audio{
                 Button("次に再生"){s.add([f.id],next:true)}
                 Button("再生キューに追加"){s.add([f.id])}
+                Button("文字起こし"){t.enqueue([f.id]);transcriptSheet=true}.disabled(!t.available || t.completed.contains(f.id))
                 Menu("プレイリストに追加"){ForEach(s.state.playlists){p in Button(p.title){s.appendPlaylist(p.id,[f.id])}}}
             }
             Button(f.favorite ? "お気に入り解除":"お気に入り"){s.toggleFavorite(f.id)}
