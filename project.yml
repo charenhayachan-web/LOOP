@@ -24,7 +24,7 @@ targets:
         OTHER_LDFLAGS: "$(inherited) -larchive -llzma -lz -lbz2 -liconv"
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        CURRENT_PROJECT_VERSION: 8
-        MARKETING_VERSION: 0.8.0
+        CURRENT_PROJECT_VERSION: 9
+        MARKETING_VERSION: 0.8.1
     scheme:
       testTargets: []

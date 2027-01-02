@@ -92,7 +92,7 @@ struct SettingsView:View{
                 LabeledContent("元の圧縮ファイル",value:"成功後に削除")
                 Text("ファイル提供元が削除を許可しない場合は元ファイルが残ります。暗号化・分割圧縮は非対応。").font(.caption).foregroundStyle(.secondary)
             }
-            Section("アプリ情報"){LabeledContent("バージョン",value:"0.8.0 左右個別認識");LabeledContent("通信",value:"認識モデル取得・DLsite接続時");Text("通常の再生・文字起こしは端末内で処理します。独立保存先を選んだ場合は、再インストール後も同じフォルダの再選択で復元できます。アプリ内保存はアプリを削除すると失われます。").font(.caption).foregroundStyle(.secondary)}
+            Section("アプリ情報"){LabeledContent("バージョン",value:"0.8.1 左右個別認識");LabeledContent("通信",value:"認識モデル取得・DLsite接続時");Text("通常の再生・文字起こしは端末内で処理します。独立保存先を選んだ場合は、再インストール後も同じフォルダの再選択で復元できます。アプリ内保存はアプリを削除すると失われます。").font(.caption).foregroundStyle(.secondary)}
         }.scrollContentBackground(.hidden).background(.black).navigationTitle("設定")
         .confirmationDialog("独立した保存フォルダを設定",isPresented:$confirmStorage,titleVisibility:.visible){
             Button("フォルダを選択"){chooseFolder=true}
@@ -1371,58 +1371,160 @@ private struct LOOPDLsiteCover:View{
 
 
 // Stored DLsite results remain accessible without reconnecting the account.
-@MainActor struct StreamTranscriptListView:View {
-    @EnvironmentObject var text:StreamTranscriptManager
-    var workID:String?=nil
-    @State private var batch:TranscriptExportBatch?
-    @State private var cleanup:URL?
-    @State private var error:String?
-    private var results:[StreamTranscriptRecord]{
-        text.selectedRecords.filter{workID==nil || $0.work_id==workID}.sorted{$0.relative_path<$1.relative_path}
+// Keep list, row and transcript detail in separate types so SwiftUI's
+// compiler does not have to solve one very deeply nested view expression.
+@MainActor struct StreamTranscriptListView: View {
+    @EnvironmentObject var text: StreamTranscriptManager
+    var workID: String? = nil
+    @State private var batch: TranscriptExportBatch?
+    @State private var cleanup: URL?
+    @State private var error: String?
+
+    private var results: [StreamTranscriptRecord] {
+        text.selectedRecords.filter { workID == nil || $0.work_id == workID }
+            .sorted { $0.relative_path < $1.relative_path }
     }
-    var body:some View{
-        List{
-            Section{
-                Toggle("左右を個別に認識",isOn:Binding(get:{text.separateChannels},set:{text.setSeparateChannels($0)}))
-                    .disabled(text.busy)
-                LabeledContent("完了",value:"\(results.filter{$0.complete}.count)件")
-                LabeledContent("部分結果",value:"\(results.filter{!$0.complete}.count)件")
-                if !text.status.isEmpty{Text(text.status).font(.caption).foregroundStyle(.secondary)}
-                Button{
-                    do{let output=try text.export(workID:workID);cleanup=output.folder;batch=output}
-                    catch{self.error=error.localizedDescription}
-                }label:{Label("JSONを一括保存",systemImage:"square.and.arrow.up")}.disabled(results.isEmpty)
-            }footer:{Text("1トラックにつき1つのJSONです。途中終了・シーク・音声の欠落がある場合は部分結果となります。")}
-            Section("音声"){
-                if results.isEmpty{Text("まだ文字起こし結果がありません。自動文字起こしをオンにして音声を再生してください。").foregroundStyle(.secondary).font(.subheadline)}
-                ForEach(results){record in
-                    NavigationLink{
-                        List {
-                            Section{Text(record.file_name);Text(record.complete ? "完了":"途中まで").foregroundStyle(.secondary)}
-                            Section("文字起こし"){
-                                if record.segments.isEmpty{Text("この範囲では認識できる発話がありませんでした。").foregroundStyle(.secondary)}
-                                ForEach(Array(record.segments.enumerated()),id:\.offset){_,segment in
-                                    VStack(alignment:.leading,spacing:6){
-                                        Text(segment.channelLabel+" · "+durationText(segment.start)+" – "+durationText(segment.end)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                        Text(segment.text)
-                                    }
-                                }
-                            }
-                        }.navigationTitle("文字起こし")
-                    }label:{
-                        VStack(alignment:.leading,spacing:5){
-                            Text(record.file_name).font(.subheadline).lineLimit(2)
-                            Text(record.work_title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            Text((record.complete ? "完了":"部分結果")+" · "+durationText(record.recognized_from_seconds)+"–"+durationText(record.recognized_through_seconds)+" · \(record.segments.count)区間")
-                                .font(.caption2).foregroundStyle(record.complete ? Color.green:Color.secondary)
-                        }
-                    }
+
+    private var separateBinding: Binding<Bool> {
+        Binding(get: { text.separateChannels }, set: { text.setSeparateChannels($0) })
+    }
+
+    private var errorBinding: Binding<Bool> {
+        Binding(get: { error != nil }, set: { if !$0 { error = nil } })
+    }
+
+    var body: some View {
+        List {
+            summarySection
+            recordsSection
+        }
+        .navigationTitle("DLsite文字起こし")
+        .scrollContentBackground(.hidden)
+        .background(.black)
+        .sheet(item: $batch, onDismiss: removeExport) { output in
+            TranscriptExportPicker(files: output.files) { batch = nil }
+        }
+        .alert("書き出しに失敗しました", isPresented: errorBinding) {
+            Button("OK") { error = nil }
+        } message: {
+            Text(error ?? "")
+        }
+    }
+
+    private var summarySection: some View {
+        let entries = results
+        let completeCount = entries.filter { $0.complete }.count
+        let partialCount = entries.count - completeCount
+        return Section {
+            Toggle("左右を個別に認識", isOn: separateBinding)
+                .disabled(text.busy)
+            LabeledContent("完了", value: String(completeCount) + "件")
+            LabeledContent("部分結果", value: String(partialCount) + "件")
+            if !text.status.isEmpty {
+                Text(text.status).font(.caption).foregroundStyle(.secondary)
+            }
+            Button(action: exportResults) {
+                Label("JSONを一括保存", systemImage: "square.and.arrow.up")
+            }
+            .disabled(entries.isEmpty)
+        } footer: {
+            Text("1トラックにつき1つのJSONです。途中終了・シーク・音声の欠落がある場合は部分結果となります。")
+        }
+    }
+
+    private var recordsSection: some View {
+        let entries = results
+        return Section("音声") {
+            if entries.isEmpty {
+                Text("まだ文字起こし結果がありません。自動文字起こしをオンにして音声を再生してください。")
+                    .foregroundStyle(.secondary)
+                    .font(.subheadline)
+            }
+            ForEach(entries) { record in
+                NavigationLink {
+                    StreamTranscriptDetailView(record: record)
+                } label: {
+                    StreamTranscriptRecordRow(record: record)
                 }
             }
-        }.navigationTitle("DLsite文字起こし").scrollContentBackground(.hidden).background(.black)
-        .sheet(item:$batch,onDismiss:{if let cleanup{try? FileManager.default.removeItem(at:cleanup)};cleanup=nil}){output in
-            TranscriptExportPicker(files:output.files){batch=nil}
         }
-        .alert("書き出しに失敗しました",isPresented:Binding(get:{error != nil},set:{if !$0{error=nil}})){Button("OK"){error=nil}}message:{Text(error ?? "")}
+    }
+
+    private func exportResults() {
+        do {
+            let output = try text.export(workID: workID)
+            cleanup = output.folder
+            batch = output
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func removeExport() {
+        if let cleanup { try? FileManager.default.removeItem(at: cleanup) }
+        cleanup = nil
+    }
+}
+
+private struct StreamTranscriptRecordRow: View {
+    let record: StreamTranscriptRecord
+
+    private var statusLine: String {
+        let status = record.complete ? "完了" : "部分結果"
+        let start = durationText(record.recognized_from_seconds)
+        let end = durationText(record.recognized_through_seconds)
+        let count = String(record.segments.count)
+        return "\(status) · \(start)–\(end) · \(count)区間"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(record.file_name).font(.subheadline).lineLimit(2)
+            Text(record.work_title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Text(statusLine)
+                .font(.caption2)
+                .foregroundStyle(record.complete ? Color.green : Color.secondary)
+        }
+    }
+}
+
+private struct StreamTranscriptDetailView: View {
+    let record: StreamTranscriptRecord
+
+    var body: some View {
+        List {
+            Section {
+                Text(record.file_name)
+                Text(record.complete ? "完了" : "途中まで").foregroundStyle(.secondary)
+            }
+            Section("文字起こし") {
+                if record.segments.isEmpty {
+                    Text("この範囲では認識できる発話がありませんでした。").foregroundStyle(.secondary)
+                }
+                ForEach(record.segments.indices, id: \.self) { index in
+                    StreamTranscriptSegmentRow(segment: record.segments[index])
+                }
+            }
+        }
+        .navigationTitle("文字起こし")
+    }
+}
+
+private struct StreamTranscriptSegmentRow: View {
+    let segment: TranscriptSegment
+
+    private var timing: String {
+        let start = durationText(segment.start)
+        let end = durationText(segment.end)
+        return "\(segment.channelLabel) · \(start) – \(end)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(timing)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            Text(segment.text)
+        }
     }
 }
