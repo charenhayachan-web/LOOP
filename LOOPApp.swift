@@ -9,7 +9,7 @@ import UniformTypeIdentifiers
     @Environment(\.scenePhase) private var phase
     var body:some Scene{
         WindowGroup {
-            RootView().environmentObject(store).environmentObject(store.transcription).environmentObject(dlsitePreview).preferredColorScheme(.dark)
+            RootView().environmentObject(store).environmentObject(store.transcription).environmentObject(store.streamTranscription).environmentObject(dlsitePreview).preferredColorScheme(.dark)
                 .onOpenURL{store.startImport([$0])}
                 .onAppear{store.dlsiteSession=dlsitePreview;dlsitePreview.attach(store);store.applicationForeground(phase == .active)}
                 .onChange(of:phase){_,value in store.applicationForeground(value == .active)}

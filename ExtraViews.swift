@@ -30,6 +30,7 @@ struct HistoryView:View{
 struct SettingsView:View{
     @EnvironmentObject var s:LoopStore
     @EnvironmentObject var t:LoopTranscriptionManager
+    @EnvironmentObject var streamText:StreamTranscriptManager
     @State private var chooseFolder=false
     @State private var confirmStorage=false
     @State private var confirmInternal=false
@@ -44,7 +45,10 @@ struct SettingsView:View{
                     t.setAutomatic(enabled)
                     if enabled,s.playing,let id=s.current?.id{t.playbackStarted(id)}
                 })).disabled(!t.available)
+                Toggle("左右を個別に認識",isOn:Binding(get:{t.separateChannels},set:{t.setSeparateChannels($0)}))
+                    .disabled(!t.canChangeMode)
                 NavigationLink{TranscriptListView()}label:{Label("文字起こし・JSON",systemImage:"waveform")}
+                Text("左右別々に認識し、同時の発話も残します。オフにすると従来の通常認識の結果を表示します。").font(.caption).foregroundStyle(.secondary)
                 Text("日本語を端末内で解析。初回のみ認識モデルの通信が必要です。画面ロック中は処理が停止する場合があります。").font(.caption).foregroundStyle(.secondary)
                 if t.activeID != nil {
                     VStack(alignment:.leading,spacing:5){
@@ -54,6 +58,16 @@ struct SettingsView:View{
                     }
                 }
                 if let error=t.storageError{Text(error).font(.caption).foregroundStyle(.orange)}
+            }
+            Section("DLsite文字起こし"){
+                Toggle("再生時に自動文字起こし",isOn:Binding(get:{streamText.automatic},set:{streamText.setAutomatic($0)}))
+                    .disabled(!streamText.available)
+                Toggle("左右を個別に認識",isOn:Binding(get:{streamText.separateChannels},set:{streamText.setSeparateChannels($0)}))
+                    .disabled(streamText.busy)
+                NavigationLink{StreamTranscriptListView()}label:{Label("DLsiteの文字起こし・JSON",systemImage:"text.document")}
+                Text("次に再生する音声から解析します。初回はモデルの取得が必要です。音声自体は保存しません。").font(.caption).foregroundStyle(.secondary)
+                if !streamText.status.isEmpty {Text(streamText.status).font(.caption).foregroundStyle(.secondary)}
+                if !streamText.available {Text(streamText.storageError ?? "iOS 26対応ビルドが必要です。").font(.caption).foregroundStyle(.orange)}
             }
             Section("再生画面"){
                 if s.miniPlayerHidden && s.current != nil{
@@ -78,7 +92,7 @@ struct SettingsView:View{
                 LabeledContent("元の圧縮ファイル",value:"成功後に削除")
                 Text("ファイル提供元が削除を許可しない場合は元ファイルが残ります。暗号化・分割圧縮は非対応。").font(.caption).foregroundStyle(.secondary)
             }
-            Section("アプリ情報"){LabeledContent("バージョン",value:"0.5.0 接続試作");LabeledContent("通信",value:"認識モデル取得・DLsite接続時");Text("通常の再生・文字起こしは端末内で処理します。独立保存先を選んだ場合は、再インストール後も同じフォルダの再選択で復元できます。アプリ内保存はアプリを削除すると失われます。").font(.caption).foregroundStyle(.secondary)}
+            Section("アプリ情報"){LabeledContent("バージョン",value:"0.8.0 左右個別認識");LabeledContent("通信",value:"認識モデル取得・DLsite接続時");Text("通常の再生・文字起こしは端末内で処理します。独立保存先を選んだ場合は、再インストール後も同じフォルダの再選択で復元できます。アプリ内保存はアプリを削除すると失われます。").font(.caption).foregroundStyle(.secondary)}
         }.scrollContentBackground(.hidden).background(.black).navigationTitle("設定")
         .confirmationDialog("独立した保存フォルダを設定",isPresented:$confirmStorage,titleVisibility:.visible){
             Button("フォルダを選択"){chooseFolder=true}
@@ -214,6 +228,8 @@ struct TranscriptListView: View {
     var body: some View {
         List {
             Section {
+                Toggle("左右を個別に認識",isOn:Binding(get:{t.separateChannels},set:{t.setSeparateChannels($0)}))
+                    .disabled(!t.canChangeMode)
                 if let active = t.activeID {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(t.phase).font(.subheadline.weight(.semibold))
@@ -521,7 +537,7 @@ private enum LOOPDLsiteAudioNetwork {
     @Published private(set) var audioWaiting=false
     @Published private(set) var audioElapsed:Double=0
     @Published private(set) var audioDuration:Double=0
-    private var catalogRevision=""
+    private(set) var catalogRevision=""
     private var audioGeneration=UUID()
     private var remotePlayer:AVPlayer?
     private var timeObserver:Any?
@@ -737,6 +753,11 @@ private enum LOOPDLsiteAudioNetwork {
                 try AVAudioSession.sharedInstance().setCategory(.playback,mode:.default)
                 try AVAudioSession.sharedInstance().setActive(true)
                 let item=AVPlayerItem(url:url)
+                if let text=self.localStore?.streamTranscription,text.automatic{
+                    let target=StreamTranscriptTarget(workID:work.id,workTitle:work.title,path:track.id,name:track.name,revision:self.catalogRevision,asset:track.asset,separateChannels:text.separateChannels)
+                    await text.prepare(item:item,target:target)
+                    guard self.audioGeneration==token else{return}
+                }
                 let player=AVPlayer(playerItem:item);self.remotePlayer=player
                 self.statusObserver=item.observe(\.status,options:[.initial,.new]){[weak self] _,_ in
                     Task{@MainActor in
@@ -763,6 +784,7 @@ private enum LOOPDLsiteAudioNetwork {
                 self.endObserver=NotificationCenter.default.addObserver(forName:.AVPlayerItemDidPlayToEndTime,object:item,queue:.main){[weak self]_ in
                     Task{@MainActor in
                         guard let self,self.audioGeneration==token else{return}
+                        self.localStore?.streamTranscription.finish(natural:true,duration:self.audioDuration)
                         self.audioPlaying=false;self.audioWaiting=false;self.nowPlaying()
                         if self.audioQueue.indices.contains(self.audioIndex+1),let work=self.currentAudioWork{
                             self.playAudioIndex(self.audioIndex+1,work:work)
@@ -792,6 +814,7 @@ private enum LOOPDLsiteAudioNetwork {
     }
     private func clearRemotePlayer(){
         remotePlayer?.pause()
+        localStore?.streamTranscription.finish(natural:false,duration:audioDuration)
         if let timeObserver {remotePlayer?.removeTimeObserver(timeObserver)}
         timeObserver=nil;statusObserver=nil;controlObserver=nil
         if let endObserver{NotificationCenter.default.removeObserver(endObserver)}
@@ -813,13 +836,21 @@ private enum LOOPDLsiteAudioNetwork {
     func resumeAudio(){
         guard !audioBusy,!connectionDenied,let player=remotePlayer else{return}
         do{try AVAudioSession.sharedInstance().setCategory(.playback,mode:.default);try AVAudioSession.sharedInstance().setActive(true)
-            if audioDuration>0 && audioElapsed>=audioDuration-0.1{player.seek(to:.zero)}
+            if audioDuration>0 && audioElapsed>=audioDuration-0.1{
+                if let work=currentAudioWork,localStore?.streamTranscription.automatic==true{
+                    playAudioIndex(audioIndex,work:work);return
+                }
+                player.seek(to:.zero)
+            }
             player.play()
         }catch{audioFailed()}
     }
     func toggleAudio(){if audioPlaying || audioWaiting{pauseAudio()}else{resumeAudio()}}
     func seekAudio(_ time:Double){
         guard let player=remotePlayer,time.isFinite,audioDuration>0 else{return}
+        if localStore?.streamTranscription.activeID != nil && abs(time-audioElapsed)>0.3{
+            localStore?.streamTranscription.finish(natural:false,duration:audioDuration)
+        }
         audioElapsed=max(0,min(time,audioDuration))
         player.seek(to:CMTime(seconds:audioElapsed,preferredTimescale:600))
         nowPlaying()
@@ -1162,6 +1193,7 @@ private struct LOOPDLsiteCover:View{
 
 @MainActor private struct LOOPDLsiteWorkView:View {
     @EnvironmentObject var session:LOOPDLsitePreview
+    @EnvironmentObject var streamText:StreamTranscriptManager
     let work:LOOPDLsiteWork
     @State private var choosing=false
     @State private var selection:[LOOPDLsiteTrack]=[]
@@ -1187,6 +1219,20 @@ private struct LOOPDLsiteCover:View{
                         }.buttonStyle(.bordered).tint(.white)
                     }.font(.subheadline).disabled(!session.canLoadAudio)
                 }
+                VStack(alignment:.leading,spacing:10){
+                    Toggle("自動文字起こし",isOn:Binding(get:{streamText.automatic},set:{streamText.setAutomatic($0)}))
+                        .font(.subheadline).disabled(!streamText.available)
+                    Toggle("左右を個別に認識",isOn:Binding(get:{streamText.separateChannels},set:{streamText.setSeparateChannels($0)}))
+                        .font(.subheadline).disabled(streamText.busy)
+                    NavigationLink{StreamTranscriptListView(workID:work.id)}label:{
+                        HStack{Label("文字起こし・JSON",systemImage:"text.document");Spacer()
+                            Text("\(streamText.selectedRecords.filter{$0.work_id==work.id}.count)件").font(.caption).foregroundStyle(.secondary)
+                            Image(systemName:"chevron.right").font(.caption)
+                        }.font(.subheadline)
+                    }
+                    if !streamText.status.isEmpty{Text(streamText.status).font(.caption).foregroundStyle(.secondary)}
+                    if !streamText.available{Text(streamText.storageError ?? "iOS 26対応ビルドが必要です。").font(.caption).foregroundStyle(.orange)}
+                }.padding(14).background(Color(white:0.10),in:RoundedRectangle(cornerRadius:14))
                 HStack{
                     Text("音声").font(.headline)
                     if !tracks.isEmpty{Text("\(tracks.count) トラック").font(.caption).foregroundStyle(.secondary)}
@@ -1214,6 +1260,12 @@ private struct LOOPDLsiteCover:View{
                                     VStack(alignment:.leading,spacing:4){
                                         Text(track.name).font(.subheadline).lineLimit(2)
                                         if !track.folder.isEmpty{Text(track.folder).font(.caption).foregroundStyle(.secondary).lineLimit(1)}
+                                        let target=StreamTranscriptTarget(workID:work.id,workTitle:work.title,path:track.id,name:track.name,revision:session.catalogRevision,asset:track.asset,separateChannels:streamText.separateChannels)
+                                        if let record=streamText.records[target.id]{
+                                            Text(record.complete ? "文字起こし完了":"部分文字起こしあり").font(.caption2).foregroundStyle(record.complete ? Color.green:Color.secondary)
+                                        }else if streamText.activeID==target.id{
+                                            Text("文字起こし中").font(.caption2).foregroundStyle(.secondary)
+                                        }
                                     }.frame(maxWidth:.infinity,alignment:.leading)
                                     if let seconds=track.seconds{Text(durationText(seconds)).font(.caption).foregroundStyle(.secondary)}
                                 }.padding(12).contentShape(Rectangle())
@@ -1222,7 +1274,7 @@ private struct LOOPDLsiteCover:View{
                         }
                     }.background(Color(white:0.10),in:RoundedRectangle(cornerRadius:14))
                 }
-                Text("試験版・ネット接続が必要です。DLsite Playの再生用音声を使用します。端末への保存・DLsite音声の文字起こしは未対応です。")
+                Text("試験版・ネット接続が必要です。文字起こしは再生開始から端末内で実行します。シークや途中終了では部分結果になります。音声自体の保存は行いません。")
                     .foregroundStyle(.secondary).font(.caption)
             }.padding(16)
         }.navigationTitle("作品").navigationBarTitleDisplayMode(.inline)
@@ -1257,6 +1309,7 @@ private struct LOOPDLsiteCover:View{
 
 @MainActor struct LOOPDLsiteMiniPlayer:View{
     @EnvironmentObject var session:LOOPDLsitePreview
+    @EnvironmentObject var streamText:StreamTranscriptManager
     @State private var expanded=false
     var body:some View{
         if let track=session.currentAudio{
@@ -1279,6 +1332,9 @@ private struct LOOPDLsiteCover:View{
                     Button{session.nextAudio()}label:{Image(systemName:"forward.end.fill").font(.title3)}.disabled(session.audioBusy)
                         .accessibilityLabel("次の音声")
                     Button{session.stopAudio()}label:{Image(systemName:"xmark").font(.subheadline)}.accessibilityLabel("再生終了")
+                }
+                if streamText.activeID != nil || streamText.finalizing>0{
+                    HStack(spacing:6){Image(systemName:"waveform.badge.mic");Text(streamText.status)}.font(.caption2).foregroundStyle(.secondary)
                 }
                 if let error=session.audioError{Text(error).font(.caption2).foregroundStyle(.orange)}
             }.padding(12).background(Color(white:0.12),in:RoundedRectangle(cornerRadius:14)).padding(.horizontal,8).padding(.bottom,3)
@@ -1310,5 +1366,63 @@ private struct LOOPDLsiteCover:View{
                 .onChange(of:session.currentAudio){_,value in if value==nil{expanded=false}}
             }
         }
+    }
+}
+
+
+// Stored DLsite results remain accessible without reconnecting the account.
+@MainActor struct StreamTranscriptListView:View {
+    @EnvironmentObject var text:StreamTranscriptManager
+    var workID:String?=nil
+    @State private var batch:TranscriptExportBatch?
+    @State private var cleanup:URL?
+    @State private var error:String?
+    private var results:[StreamTranscriptRecord]{
+        text.selectedRecords.filter{workID==nil || $0.work_id==workID}.sorted{$0.relative_path<$1.relative_path}
+    }
+    var body:some View{
+        List{
+            Section{
+                Toggle("左右を個別に認識",isOn:Binding(get:{text.separateChannels},set:{text.setSeparateChannels($0)}))
+                    .disabled(text.busy)
+                LabeledContent("完了",value:"\(results.filter{$0.complete}.count)件")
+                LabeledContent("部分結果",value:"\(results.filter{!$0.complete}.count)件")
+                if !text.status.isEmpty{Text(text.status).font(.caption).foregroundStyle(.secondary)}
+                Button{
+                    do{let output=try text.export(workID:workID);cleanup=output.folder;batch=output}
+                    catch{self.error=error.localizedDescription}
+                }label:{Label("JSONを一括保存",systemImage:"square.and.arrow.up")}.disabled(results.isEmpty)
+            }footer:{Text("1トラックにつき1つのJSONです。途中終了・シーク・音声の欠落がある場合は部分結果となります。")}
+            Section("音声"){
+                if results.isEmpty{Text("まだ文字起こし結果がありません。自動文字起こしをオンにして音声を再生してください。").foregroundStyle(.secondary).font(.subheadline)}
+                ForEach(results){record in
+                    NavigationLink{
+                        List {
+                            Section{Text(record.file_name);Text(record.complete ? "完了":"途中まで").foregroundStyle(.secondary)}
+                            Section("文字起こし"){
+                                if record.segments.isEmpty{Text("この範囲では認識できる発話がありませんでした。").foregroundStyle(.secondary)}
+                                ForEach(Array(record.segments.enumerated()),id:\.offset){_,segment in
+                                    VStack(alignment:.leading,spacing:6){
+                                        Text(segment.channelLabel+" · "+durationText(segment.start)+" – "+durationText(segment.end)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                        Text(segment.text)
+                                    }
+                                }
+                            }
+                        }.navigationTitle("文字起こし")
+                    }label:{
+                        VStack(alignment:.leading,spacing:5){
+                            Text(record.file_name).font(.subheadline).lineLimit(2)
+                            Text(record.work_title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            Text((record.complete ? "完了":"部分結果")+" · "+durationText(record.recognized_from_seconds)+"–"+durationText(record.recognized_through_seconds)+" · \(record.segments.count)区間")
+                                .font(.caption2).foregroundStyle(record.complete ? Color.green:Color.secondary)
+                        }
+                    }
+                }
+            }
+        }.navigationTitle("DLsite文字起こし").scrollContentBackground(.hidden).background(.black)
+        .sheet(item:$batch,onDismiss:{if let cleanup{try? FileManager.default.removeItem(at:cleanup)};cleanup=nil}){output in
+            TranscriptExportPicker(files:output.files){batch=nil}
+        }
+        .alert("書き出しに失敗しました",isPresented:Binding(get:{error != nil},set:{if !$0{error=nil}})){Button("OK"){error=nil}}message:{Text(error ?? "")}
     }
 }

@@ -5,6 +5,8 @@ import MediaPlayer
 import UIKit
 import ImageIO
 import CoreMedia
+import MediaToolbox
+import CryptoKit
 #if canImport(Speech)
 import Speech
 #endif
@@ -21,6 +23,7 @@ import Speech
     @Published var videoURL:URL?
     @Published private(set) var miniPlayerHidden=UserDefaults.standard.bool(forKey:"loop.mini.hidden")
     let transcription=LoopTranscriptionManager()
+    let streamTranscription=StreamTranscriptManager()
     weak var dlsiteSession:LOOPDLsitePreview?
     let root:URL
     @Published private(set) var externalLibrary=false
@@ -92,10 +95,11 @@ import Speech
             return TranscriptSource(id:f.id,digest:f.digest,fileName:f.name,relativePath:f.path,
                                     workTitle:self.work(f.workID)?.title ?? "",url:self.url(f))
         }}
+        if storageReadable{streamTranscription.configure(root:root)}
         repairImportedPaths()
     }
     var storageBlocked:Bool{!storageReadable || storageMoving || restartRequired}
-    var canChooseStorage:Bool{!storageMoving && !restartRequired && !importing && transcription.activeID == nil && !repairRunning}
+    var canChooseStorage:Bool{!storageMoving && !restartRequired && !importing && transcription.activeID == nil && !streamTranscription.busy && !repairRunning}
     func applicationForeground(_ active:Bool){
         appForeground=active
         transcription.setForeground(active && !storageBlocked)
@@ -103,6 +107,7 @@ import Speech
     }
     func chooseLibraryFolder(_ selected:URL){
         guard canChooseStorage else{alert="取り込み・文字起こし・修復が終わってから変更してください。";return}
+        dlsiteSession?.stopAudio()
         guard selected.startAccessingSecurityScopedResource() else{alert="保存フォルダへのアクセスが許可されませんでした。";return}
         let (target,child)=IndependentLibrary.target(selected)
         do {
@@ -151,6 +156,7 @@ import Speech
     func cancelMigration(){migrationControl?.cancel()}
     func reopenInternalLibrary(){
         guard canChooseStorage else{return}
+        dlsiteSession?.stopAudio()
         // Recovery only: neither external nor internal data is deleted.
         if storageReadable{pause();save()}
         transcription.setForeground(false);player?.stop();player=nil;playing=false
@@ -555,11 +561,24 @@ struct TranscriptSegment: Codable, Sendable {
     let start: Double
     let end: Double
     let text: String
+    // Optional for schema v1, so old mixed transcripts still decode.
+    let channel: String?
+    init(start:Double,end:Double,text:String,channel:String?=nil){
+        self.start=start;self.end=end;self.text=text;self.channel=channel
+    }
+    var channelLabel:String{
+        switch channel{case "left":return "左";case "right":return "右";case "mono":return "モノラル";default:return "通常"}
+    }
 }
 
 struct TranscriptOutput: Sendable {
     let duration: Double
     let segments: [TranscriptSegment]
+    let mode:String
+    let sourceChannels:Int?
+    init(duration:Double,segments:[TranscriptSegment],mode:String="mixed",sourceChannels:Int?=nil){
+        self.duration=duration;self.segments=segments;self.mode=mode;self.sourceChannels=sourceChannels
+    }
 }
 
 struct TranscriptDocument: Codable {
@@ -573,6 +592,8 @@ struct TranscriptDocument: Codable {
     var language: String
     var createdAt: String
     var segments: [TranscriptSegment]
+    var recognitionMode:String?=nil
+    var sourceChannels:Int?=nil
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
@@ -585,6 +606,8 @@ struct TranscriptDocument: Codable {
         case language
         case createdAt = "created_at"
         case segments
+        case recognitionMode = "recognition_mode"
+        case sourceChannels = "source_channels"
     }
 
     func data() throws -> Data {
@@ -594,6 +617,69 @@ struct TranscriptDocument: Codable {
     }
 }
 
+
+// One channel only: the explicit channel map prevents the converter from
+// silently downmixing the opposite channel. PCM is not written to storage.
+private final class SelectedChannelConverter {
+    let index:Int
+    let target:AVAudioFormat
+    private var converter:AVAudioConverter?
+    private var previous:AVAudioFormat?
+    init(index:Int,target:AVAudioFormat){self.index=index;self.target=target}
+    func convert(_ input:AVAudioPCMBuffer)throws->AVAudioPCMBuffer{
+        guard index>=0,index<Int(input.format.channelCount),
+              input.format.sampleRate.isFinite,input.format.sampleRate>0,target.sampleRate>0 else{
+            throw ImportError("左右チャンネルを分離できません。")
+        }
+        if input.format.channelCount==1 && index==0 && input.format==target{return input}
+        if previous != input.format{
+            guard let c=AVAudioConverter(from:input.format,to:target) else{throw ImportError("音声変換形式に対応していません。")}
+            c.channelMap=Array(repeating:NSNumber(value:index),count:Int(target.channelCount))
+            c.primeMethod = .none
+            converter=c;previous=input.format
+        }
+        let size=ceil(Double(input.frameLength)*target.sampleRate/input.format.sampleRate)+1024
+        guard size.isFinite,size>0,size<=Double(UInt32.max),let converter,
+              let out=AVAudioPCMBuffer(pcmFormat:target,frameCapacity:AVAudioFrameCount(size)) else{
+            throw ImportError("音声バッファを準備できません。")
+        }
+        var supplied=false
+        var failure:NSError?
+        let status=converter.convert(to:out,error:&failure){_,state in
+            if supplied{state.pointee = .noDataNow;return nil}
+            supplied=true;state.pointee = .haveData;return input
+        }
+        guard status != .error,failure==nil else{throw ImportError("左右の音声変換に失敗しました。")}
+        return out
+    }
+}
+
+#if compiler(>=6.2) && canImport(Speech)
+@available(iOS 26.0, *)
+private struct FileChannelSequence:AsyncSequence,@unchecked Sendable{
+    typealias Element=AnalyzerInput
+    let audio:AVAudioFile
+    let converter:SelectedChannelConverter
+    func makeAsyncIterator()->Iterator{Iterator(audio:audio,converter:converter)}
+    struct Iterator:AsyncIteratorProtocol{
+        let audio:AVAudioFile
+        let converter:SelectedChannelConverter
+        mutating func next() async throws -> AnalyzerInput?{
+            while true{
+                try Task.checkCancellation()
+                guard let buffer=AVAudioPCMBuffer(pcmFormat:audio.processingFormat,frameCapacity:8192) else{
+                    throw ImportError("音声バッファを準備できません。")
+                }
+                try audio.read(into:buffer,frameCount:8192)
+                if buffer.frameLength==0{return nil}
+                let output=try converter.convert(buffer)
+                if output.frameLength>0{return AnalyzerInput(buffer:output)}
+            }
+        }
+    }
+}
+#endif
+
 enum TranscriptEngine {
     static var available: Bool {
         #if compiler(>=6.2) && canImport(Speech)
@@ -602,10 +688,11 @@ enum TranscriptEngine {
         return false
     }
 
-    static func process(_ source: TranscriptSource,
+    static func process(_ source: TranscriptSource,separateChannels:Bool,
                         report: @escaping @Sendable (Double?, String) -> Void) async throws -> TranscriptOutput {
         #if compiler(>=6.2) && canImport(Speech)
         if #available(iOS 26.0, *) {
+            if separateChannels{return try await analyzeChannels(source,report:report)}
             return try await analyze(source, report: report)
         }
         #endif
@@ -676,6 +763,55 @@ enum TranscriptEngine {
         }
         return segments.sorted { $0.start == $1.start ? $0.end < $1.end : $0.start < $1.start }
     }
+
+    @available(iOS 26.0, *)
+    private static func analyzeChannels(_ source:TranscriptSource,report:@escaping @Sendable (Double?,String)->Void)async throws->TranscriptOutput{
+        let probe=try AVAudioFile(forReading:source.url)
+        let channels=Int(probe.processingFormat.channelCount)
+        let duration=Double(probe.length)/probe.processingFormat.sampleRate
+        guard duration.isFinite,duration>0 else{throw ImportError("音声の長さを取得できません。")}
+        guard channels==1 || channels==2 else{throw ImportError("左右独立認識は1ch・2chの音声に対応しています。通常認識に切り替えてください。")}
+        if channels==1{
+            let result=try await analyze(source,report:report)
+            return TranscriptOutput(duration:result.duration,segments:result.segments.map{TranscriptSegment(start:$0.start,end:$0.end,text:$0.text,channel:"mono")},mode:"mono",sourceChannels:1)
+        }
+        guard SpeechTranscriber.isAvailable,let locale=await SpeechTranscriber.supportedLocale(equivalentTo:Locale(identifier:"ja_JP")) else{
+            throw ImportError("日本語の文字起こしを利用できません。")
+        }
+        var all=[TranscriptSegment]()
+        // Decode one channel at a time to avoid competing on-device models.
+        // Both passes begin at the original file's time zero.
+        for index in 0..<2 {
+            try Task.checkCancellation()
+            let label=index==0 ? "left":"right"
+            let name=index==0 ? "左":"右"
+            report(Double(index)/2,name+"チャンネルを準備中")
+            let transcriber=SpeechTranscriber(locale:locale,transcriptionOptions:[],reportingOptions:[],attributeOptions:[.audioTimeRange])
+            if let request=try await AssetInventory.assetInstallationRequest(supporting:[transcriber]){
+                report(nil,"日本語モデルを取得中");try await request.downloadAndInstall()
+            }
+            guard let format=await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith:[transcriber]) else{throw ImportError("認識用音声形式を準備できません。")}
+            let audio=try AVAudioFile(forReading:source.url,commonFormat:.pcmFormatFloat32,interleaved:false)
+            let sequence=FileChannelSequence(audio:audio,converter:SelectedChannelConverter(index:index,target:format))
+            let analyzer=SpeechAnalyzer(modules:[transcriber])
+            let output=try await withTaskCancellationHandler(operation:{
+                async let collected=collect(transcriber,duration:duration,report:{value,_ in
+                    report(value.map{(Double(index)+$0)/2},name+"チャンネルを解析中")
+                })
+                do{
+                    guard let last=try await analyzer.analyzeSequence(sequence) else{throw ImportError("音声データがありません。")}
+                    try Task.checkCancellation()
+                    try await analyzer.finalizeAndFinish(through:last)
+                    return try await collected
+                }catch{await analyzer.cancelAndFinishNow();throw error}
+            },onCancel:{Task{await analyzer.cancelAndFinishNow()}})
+            all += output.map{TranscriptSegment(start:$0.start,end:$0.end,text:$0.text,channel:label)}
+        }
+        // Overlap across channels is intentional. Never discard similar speech:
+        // crosstalk and two speakers are not reliably distinguishable by text alone.
+        all.sort{a,b in a.start==b.start ? (a.channel ?? "")<(b.channel ?? "") : a.start<b.start}
+        return TranscriptOutput(duration:duration,segments:all,mode:"separate_stereo",sourceChannels:2)
+    }
     #endif
 }
 
@@ -687,6 +823,7 @@ struct TranscriptExportBatch: Identifiable {
 
 @MainActor final class LoopTranscriptionManager: ObservableObject {
     @Published private(set) var automatic = UserDefaults.standard.bool(forKey: "loop.transcription.auto")
+    @Published private(set) var separateChannels = UserDefaults.standard.object(forKey:"loop.transcription.separate") as? Bool ?? true
     @Published private(set) var pending: [UUID] = []
     @Published private(set) var completed: Set<UUID> = []
     @Published private(set) var failures: [UUID: String] = [:]
@@ -715,16 +852,9 @@ struct TranscriptExportBatch: Identifiable {
             let settingURL=location.appendingPathComponent("settings.json")
             if let data=try? Data(contentsOf:settingURL),let value=try? JSONDecoder().decode(Bool.self,from:data){automatic=value}
             setAutomatic(automatic)
-            let files = try fm.contentsOfDirectory(at: location, includingPropertiesForKeys: nil)
-            completed = Set(files.compactMap { u -> UUID? in
-                guard u.pathExtension == "json" else {return nil}
-                return UUID(uuidString: u.deletingPathExtension().lastPathComponent)
-            })
-            if let data = try? Data(contentsOf: queueURL),
-               let restored = try? JSONDecoder().decode([UUID].self, from: data) {
-                var seen = Set<UUID>()
-                pending = restored.filter { resolve($0) != nil && seen.insert($0).inserted && !hasValidRecord($0) }
-            }
+            if let data=try? Data(contentsOf:location.appendingPathComponent("channel-mode.json")),
+               let value=try? JSONDecoder().decode(Bool.self,from:data){separateChannels=value}
+            reloadMode()
             saveQueue()
         } catch {
             storageError = error.localizedDescription
@@ -734,11 +864,39 @@ struct TranscriptExportBatch: Identifiable {
 
     private var queueURL: URL {
         // Only called when configure has successfully set directory.
-        directory!.appendingPathComponent("pending.json")
+        directory!.appendingPathComponent(separateChannels ? "pending-stereo.json":"pending.json")
     }
 
-    private func resultURL(_ id: UUID) -> URL? {
-        directory?.appendingPathComponent(id.uuidString + ".json", isDirectory: false)
+    private func resultURL(_ id: UUID,mode:Bool?=nil) -> URL? {
+        let separated=mode ?? separateChannels
+        return directory?.appendingPathComponent(id.uuidString + (separated ? "-stereo.json":".json"),isDirectory:false)
+    }
+
+    private func reloadMode(){
+        completed=[];failures=[:];pending=[]
+        guard let directory else{return}
+        let suffix=separateChannels ? "-stereo.json":".json"
+        let files=(try? fm.contentsOfDirectory(at:directory,includingPropertiesForKeys:nil)) ?? []
+        for url in files {
+            let name=url.lastPathComponent
+            guard name.hasSuffix(suffix),let id=UUID(uuidString:String(name.dropLast(suffix.count))),hasValidRecord(id) else{continue}
+            completed.insert(id)
+        }
+        if let data=try? Data(contentsOf:queueURL),let restored=try? JSONDecoder().decode([UUID].self,from:data){
+            var seen=Set<UUID>()
+            pending=restored.filter{resolve?($0) != nil && seen.insert($0).inserted && !hasValidRecord($0)}
+        }
+    }
+    var canChangeMode:Bool{worker==nil && pending.isEmpty}
+    func setSeparateChannels(_ value:Bool){
+        guard canChangeMode,value != separateChannels else{return}
+        saveQueue()
+        separateChannels=value;UserDefaults.standard.set(value,forKey:"loop.transcription.separate")
+        if let directory{
+            do{try JSONEncoder().encode(value).write(to:directory.appendingPathComponent("channel-mode.json"),options:.atomic)}
+            catch{storageError="文字起こし設定を保存できません。"}
+        }
+        reloadMode();startNext()
     }
 
     private func read(_ id: UUID) -> TranscriptDocument? {
@@ -748,7 +906,8 @@ struct TranscriptExportBatch: Identifiable {
 
     private func hasValidRecord(_ id: UUID) -> Bool {
         guard let source = resolve?(id), let record = read(id) else {return false}
-        return record.fileID == id && record.sourceDigest == source.digest
+        return record.fileID == id && record.sourceDigest == source.digest &&
+            (!separateChannels || record.recognitionMode=="separate_stereo" || record.recognitionMode=="mono")
     }
 
     private func saveQueue() {
@@ -806,9 +965,17 @@ struct TranscriptExportBatch: Identifiable {
         pending.removeAll { ids.contains($0) }
         if let activeID, ids.contains(activeID) {worker?.cancel()}
         for id in ids {
-            if let u = resultURL(id), fm.fileExists(atPath: u.path) {
-                do {try fm.removeItem(at: u)}
-                catch {storageError = "文字起こしの削除に失敗: " + error.localizedDescription}
+            for mode in [false,true]{
+                if let u=resultURL(id,mode:mode),fm.fileExists(atPath:u.path){
+                    do{try fm.removeItem(at:u)}
+                    catch{storageError="文字起こしの削除に失敗: "+error.localizedDescription}
+                }
+                if let directory{
+                    let q=directory.appendingPathComponent(mode ? "pending-stereo.json":"pending.json")
+                    if let data=try? Data(contentsOf:q),let values=try? JSONDecoder().decode([UUID].self,from:data){
+                        try? JSONEncoder().encode(values.filter{$0 != id}).write(to:q,options:.atomic)
+                    }
+                }
             }
             completed.remove(id)
             failures[id] = nil
@@ -844,8 +1011,9 @@ struct TranscriptExportBatch: Identifiable {
                     self.phase = message
                 }
             }
+            let separate=separateChannels
             let task = Task.detached(priority: .utility) {
-                try await TranscriptEngine.process(source, report: report)
+                try await TranscriptEngine.process(source,separateChannels:separate,report:report)
             }
             worker = task
             Task { [weak self] in
@@ -855,11 +1023,12 @@ struct TranscriptExportBatch: Identifiable {
                     // The file might have been renamed, moved or removed while reading.
                     if self.pending.contains(id), let current = self.resolve?(id),
                        current.digest == source.digest, let destination = self.resultURL(id) {
-                        let record = TranscriptDocument(fileID: id, sourceDigest: current.digest,
+                        var record = TranscriptDocument(fileID: id, sourceDigest: current.digest,
                             fileName: current.fileName, relativePath: current.relativePath,
                             workTitle: current.workTitle, durationSeconds: output.duration,
                             language: "ja-JP", createdAt: ISO8601DateFormatter().string(from: Date()),
                             segments: output.segments)
+                        record.schemaVersion=2;record.recognitionMode=output.mode;record.sourceChannels=output.sourceChannels
                         try record.data().write(to: destination, options: .atomic)
                         self.completed.insert(id)
                     }
@@ -909,9 +1078,10 @@ struct TranscriptExportBatch: Identifiable {
                     stem.append(c)
                 }
                 if stem.isEmpty {stem = "audio"}
-                var name = stem + ".json"
+                let suffix=separateChannels ? "-stereo.json":".json"
+                var name = stem + suffix
                 if !names.insert(name.lowercased()).inserted {
-                    name = stem + "-" + id.uuidString + ".json"
+                    name = stem + "-" + id.uuidString + suffix
                     guard names.insert(name.lowercased()).inserted else {continue}
                 }
                 let url = batch.appendingPathComponent(name, isDirectory: false)
@@ -1050,5 +1220,460 @@ enum IndependentLibrary {
             try? fm.removeItem(at:stage)
             throw error
         }
+    }
+}
+
+
+// MARK: - Playback-only, on-device speech transcription for authorized streams
+// Only use the public decoded-audio playback tap. No additional media fetch,
+// original audio archive, microphone, or protected-content processing.
+struct StreamTranscriptRecord: Codable, Identifiable {
+    var schema_version = 1
+    var id: String
+    var source = "dlsite_play"
+    var work_id: String
+    var work_title: String
+    var file_name: String
+    var relative_path: String
+    var revision: String
+    var language = "ja-JP"
+    var duration_seconds: Double?
+    var recognized_from_seconds: Double
+    var recognized_through_seconds: Double
+    var complete: Bool
+    var created_at: String
+    var segments: [TranscriptSegment]
+    var recognition_mode:String?=nil
+    var source_channels:Int?=nil
+}
+struct StreamTranscriptTarget: Sendable {
+    let id:String
+    let workID:String
+    let workTitle:String
+    let path:String
+    let name:String
+    let revision:String
+    let separateChannels:Bool
+    init(workID:String,workTitle:String,path:String,name:String,revision:String,asset:String,separateChannels:Bool=false){
+        self.workID=workID;self.workTitle=workTitle;self.path=path;self.name=name;self.revision=revision
+        self.separateChannels=separateChannels
+        let parts=[workID,revision,path,asset]+(separateChannels ? ["channel-split-v1"]:[])
+        self.id=SHA256.hash(data:Data(parts.joined(separator:"\u{0}").utf8)).map{String(format:"%02x",$0)}.joined()
+    }
+}
+private struct StreamTranscriptOutput: Sendable {
+    let start:Double
+    let end:Double
+    let continuous:Bool
+    let segments:[TranscriptSegment]
+    let mode:String
+    let sourceChannels:Int?
+    init(start:Double,end:Double,continuous:Bool,segments:[TranscriptSegment],mode:String="mixed",sourceChannels:Int?=nil){
+        self.start=start;self.end=end;self.continuous=continuous;self.segments=segments
+        self.mode=mode;self.sourceChannels=sourceChannels
+    }
+}
+private struct StreamPCM: @unchecked Sendable {
+    let buffer:AVAudioPCMBuffer
+    let start:Double
+}
+private final class StreamPCMFeed: @unchecked Sendable {
+    let packets:AsyncStream<StreamPCM>
+    private let continuation:AsyncStream<StreamPCM>.Continuation
+    private let closureLock=NSLock()
+    private var closed=false
+    // Only the tap's serialized prepare/process/unprepare callbacks touch this.
+    var format:AVAudioFormat?
+    init(){
+        let pair=AsyncStream<StreamPCM>.makeStream(bufferingPolicy:.bufferingOldest(120))
+        packets=pair.stream;continuation=pair.continuation
+    }
+    func finish(){
+        closureLock.lock();closed=true;closureLock.unlock()
+        continuation.finish()
+    }
+    func receive(_ list:UnsafeMutablePointer<AudioBufferList>,frames:CMItemCount,start:Double){
+        // Never wait for the UI's finish operation from the playback callback.
+        guard closureLock.try() else{return}
+        let shouldCopy = !closed
+        closureLock.unlock()
+        guard shouldCopy,let format,frames>0,frames<=65536,start.isFinite,start>=(-0.05),
+              let copy=AVAudioPCMBuffer(pcmFormat:format,frameCapacity:AVAudioFrameCount(frames)) else{return}
+        copy.frameLength=AVAudioFrameCount(frames)
+        let src=UnsafeMutableAudioBufferListPointer(list)
+        let dst=UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+        guard src.count==dst.count else{return}
+        for i in 0..<src.count {
+            guard let a=src[i].mData,let b=dst[i].mData,
+                  src[i].mDataByteSize>=dst[i].mDataByteSize else{return}
+            memcpy(b,a,Int(dst[i].mDataByteSize))
+        }
+        // Bounded queue, never write audio bytes to disk; a gap is detected
+        // from the source timecode rather than silently shifting timestamps.
+        _ = push(StreamPCM(buffer:copy,start:max(0,start)))
+    }
+    // A playback buffer is read-only after copying; each channel has its own
+    // converter and a bounded consumer queue.
+    func push(_ packet:StreamPCM)->Bool{
+        switch continuation.yield(packet){
+        case .enqueued:return true
+        case .dropped:
+            continuation.finish()
+            if closureLock.try(){closed=true;closureLock.unlock()}
+            return false
+        case .terminated:return false
+        @unknown default:return false
+        }
+    }
+}
+
+#if compiler(>=6.2) && canImport(Speech)
+@available(iOS 26.0, *)
+private enum StreamSpeechEngine {
+    static func installTap(item:AVPlayerItem,track:AVAssetTrack,feed:StreamPCMFeed)throws{
+        var callbacks=MTAudioProcessingTapCallbacks(
+            version:kMTAudioProcessingTapCallbacksVersion_0,
+            clientInfo:Unmanaged.passUnretained(feed).toOpaque(),
+            init:{_,clientInfo,storage in
+                storage.pointee=clientInfo
+                if let clientInfo{_ = Unmanaged<StreamPCMFeed>.fromOpaque(clientInfo).retain()}
+            },
+            finalize:{tap in
+                Unmanaged<StreamPCMFeed>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).release()
+            },
+            prepare:{tap,_,description in
+                let feed=Unmanaged<StreamPCMFeed>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+                var format=description.pointee
+                feed.format=AVAudioFormat(streamDescription:&format)
+            },
+            unprepare:{tap in
+                let feed=Unmanaged<StreamPCMFeed>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+                feed.format=nil
+            },
+            process:{tap,frames,_,list,outFrames,outFlags in
+                var time=CMTimeRange.invalid
+                let status=MTAudioProcessingTapGetSourceAudio(tap,frames,list,outFlags,&time,outFrames)
+                guard status==noErr,outFrames.pointee>0 else{return}
+                let feed=Unmanaged<StreamPCMFeed>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+                // The original buffers remain unchanged, so playback continues normally.
+                feed.receive(list,frames:outFrames.pointee,start:time.start.seconds)
+            })
+        var tap:MTAudioProcessingTap?
+        guard MTAudioProcessingTapCreate(kCFAllocatorDefault,&callbacks,kMTAudioProcessingTapCreationFlag_PostEffects,&tap)==noErr,
+              let tap else{throw ImportError("音声の再生タップを準備できません。")}
+        let parameters=AVMutableAudioMixInputParameters(track:track)
+        parameters.audioTapProcessor=tap
+        let mix=AVMutableAudioMix()
+        mix.inputParameters=[parameters]
+        item.audioMix=mix
+    }
+    static func prepare()async throws->(SpeechTranscriber,AVAudioFormat){
+        guard SpeechTranscriber.isAvailable,
+              let locale=await SpeechTranscriber.supportedLocale(equivalentTo:Locale(identifier:"ja_JP")) else{
+            throw ImportError("日本語の端末内文字起こしに対応していません。")
+        }
+        let transcriber=SpeechTranscriber(locale:locale,transcriptionOptions:[],reportingOptions:[],attributeOptions:[.audioTimeRange])
+        if let request=try await AssetInventory.assetInstallationRequest(supporting:[transcriber]){
+            try await request.downloadAndInstall()
+        }
+        guard let format=await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith:[transcriber]) else{
+            throw ImportError("音声認識形式を準備できません。")
+        }
+        return(transcriber,format)
+    }
+    static func analyze(feed:StreamPCMFeed,transcriber:SpeechTranscriber,format:AVAudioFormat,
+                        channelIndex:Int?=nil,channelLabel:String?=nil,expectedChannels:Int?=nil,
+                        report:@escaping @Sendable (Double)->Void)async throws->StreamTranscriptOutput{
+        let analyzer=SpeechAnalyzer(modules:[transcriber])
+        // Unbounded analysis input is safe here only for the bounded real-time
+        // producer: use a second bounded queue to ensure memory cannot grow.
+        let pair=AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy:.bufferingOldest(120))
+        let converterTask=Task.detached(priority:.utility){() -> (Double,Double,Bool) in
+            defer{pair.continuation.finish()}
+            var first:Double?,end:Double=0,continuous=true
+            var converter:AVAudioConverter?
+            var previousFormat:AVAudioFormat?
+            let isolated=channelIndex.map{SelectedChannelConverter(index:$0,target:format)}
+            var lastReport:Double = -5
+            for await packet in feed.packets {
+                if Task.isCancelled{continuous=false;break}
+                let input=packet.buffer
+                if let expectedChannels,Int(input.format.channelCount) != expectedChannels{continuous=false;break}
+                let interval=Double(input.frameLength)/input.format.sampleRate
+                guard interval.isFinite,interval>0,packet.start.isFinite else{continuous=false;break}
+                // A seek, dropped packet, or discontinuity ends this run.
+                if first != nil && abs(packet.start-end)>0.20{continuous=false;break}
+                if first==nil{first=packet.start}
+                let output:AVAudioPCMBuffer
+                if let isolated{
+                    guard let converted=try? isolated.convert(input) else{continuous=false;break}
+                    if converted.frameLength==0{end=packet.start+interval;continue}
+                    output=converted
+                }else if input.format==format{output=input}
+                else{
+                    if previousFormat != input.format{
+                        converter=AVAudioConverter(from:input.format,to:format)
+                        converter?.primeMethod = .none
+                        previousFormat=input.format
+                    }
+                    guard let converter,
+                          let converted=AVAudioPCMBuffer(pcmFormat:format,frameCapacity:AVAudioFrameCount(ceil(Double(input.frameLength)*format.sampleRate/input.format.sampleRate)+1024)) else{continuous=false;break}
+                    var supplied=false
+                    var error:NSError?
+                    let result=converter.convert(to:converted,error:&error){_,status in
+                        if supplied{status.pointee = .noDataNow;return nil}
+                        supplied=true;status.pointee = .haveData;return input
+                    }
+                    guard result != .error,error==nil else{continuous=false;break}
+                    if converted.frameLength==0{end=packet.start+interval;continue}
+                    output=converted
+                }
+                // Analysis timestamps start at zero for this continuous run.
+                // The first actual media time is added only when writing JSON.
+                if case .dropped = pair.continuation.yield(AnalyzerInput(buffer:output)){continuous=false;break}
+                end=packet.start+interval
+                if end-lastReport>=2{report(end);lastReport=end}
+            }
+            feed.finish()
+            return(first ?? 0,end,continuous)
+        }
+        return try await withTaskCancellationHandler(operation:{
+            async let resultSegments=collect(transcriber)
+            do{
+                let last=try await analyzer.analyzeSequence(pair.stream)
+                let coverage=await converterTask.value
+                guard let last,coverage.1>coverage.0 else{throw ImportError("再生音声を受け取れませんでした。このストリームでは文字起こしできない可能性があります。")}
+                try await analyzer.finalizeAndFinish(through:last)
+                let segments=try await resultSegments
+                let absolute=segments.compactMap{segment -> TranscriptSegment? in
+                    let start=max(coverage.0,segment.start+coverage.0)
+                    let end=min(coverage.1,segment.end+coverage.0)
+                    guard end>start else{return nil}
+                    return TranscriptSegment(start:start,end:end,text:segment.text,channel:channelLabel)
+                }
+                return StreamTranscriptOutput(start:coverage.0,end:coverage.1,continuous:coverage.2,segments:absolute,
+                    mode:channelLabel=="mono" ? "mono":(channelLabel==nil ? "mixed":"separate_stereo"),sourceChannels:expectedChannels)
+            }catch{
+                feed.finish();converterTask.cancel();pair.continuation.finish()
+                await analyzer.cancelAndFinishNow()
+                throw error
+            }
+        },onCancel:{
+            feed.finish();converterTask.cancel();pair.continuation.finish()
+            Task{await analyzer.cancelAndFinishNow()}
+        })
+    }
+    // One playback tap, two independent SpeechAnalyzer sessions, no secondary
+    // media request and no persisted decoded audio. If either lane cannot keep
+    // up, stop capture rather than inventing or shifting the other lane's time.
+    static func analyzeStereo(feed:StreamPCMFeed,left:(SpeechTranscriber,AVAudioFormat),
+                              right:(SpeechTranscriber,AVAudioFormat),
+                              report:@escaping @Sendable (Double)->Void)async throws->StreamTranscriptOutput{
+        let l=StreamPCMFeed(),r=StreamPCMFeed()
+        let distributor=Task.detached(priority:.utility){
+            defer{l.finish();r.finish();feed.finish()}
+            for await packet in feed.packets{
+                if Task.isCancelled || !l.push(packet) || !r.push(packet){break}
+            }
+        }
+        return try await withTaskCancellationHandler(operation:{
+            async let a=analyze(feed:l,transcriber:left.0,format:left.1,channelIndex:0,channelLabel:"left",expectedChannels:2,report:report)
+            async let b=analyze(feed:r,transcriber:right.0,format:right.1,channelIndex:1,channelLabel:"right",expectedChannels:2,report:{_ in})
+            do{
+                let (lo,ro)=try await (a,b)
+                _ = await distributor.value
+                let start=max(lo.start,ro.start),end=min(lo.end,ro.end)
+                guard end>start else{throw ImportError("左右両方の音声を取得できませんでした。")}
+                let segments=(lo.segments+ro.segments).compactMap{seg -> TranscriptSegment? in
+                    // Keep only segments wholly contained in the shared observed interval.
+                    guard seg.start>=start-0.001,seg.end<=end+0.001 else{return nil}
+                    return seg
+                }.sorted{a,b in a.start==b.start ? (a.channel ?? "")<(b.channel ?? "") : a.start<b.start}
+                return StreamTranscriptOutput(start:start,end:end,continuous:lo.continuous && ro.continuous,
+                    segments:segments,mode:"separate_stereo",sourceChannels:2)
+            }catch{
+                feed.finish();l.finish();r.finish();distributor.cancel();throw error
+            }
+        },onCancel:{
+            feed.finish();l.finish();r.finish();distributor.cancel()
+        })
+    }
+    private static func collect(_ transcriber:SpeechTranscriber)async throws->[TranscriptSegment]{
+        var segments=[TranscriptSegment]()
+        for try await result in transcriber.results{
+            try Task.checkCancellation()
+            guard result.isFinal else{continue}
+            let text=String(result.text.characters).trimmingCharacters(in:.whitespacesAndNewlines)
+            let start=result.range.start.seconds,end=CMTimeRangeGetEnd(result.range).seconds
+            if !text.isEmpty,start.isFinite,end.isFinite,end>start{
+                segments.append(TranscriptSegment(start:start,end:end,text:text))
+            }
+        }
+        return segments.sorted{$0.start<$1.start}
+    }
+}
+#endif
+
+@MainActor final class StreamTranscriptManager:ObservableObject{
+    @Published private(set) var automatic=UserDefaults.standard.bool(forKey:"loop.transcription.dlsite.auto")
+    @Published private(set) var separateChannels=UserDefaults.standard.object(forKey:"loop.transcription.dlsite.separate") as? Bool ?? true
+    @Published private(set) var records:[String:StreamTranscriptRecord]=[:]
+    @Published private(set) var status=""
+    @Published private(set) var activeID:String?
+    @Published private(set) var finalizing=0
+    @Published private(set) var storageError:String?
+    private var directory:URL?
+    private var generation=UUID()
+    private var capture:StreamPCMFeed?
+    private var worker:Task<StreamTranscriptOutput,Error>?
+    private var activeTarget:StreamTranscriptTarget?
+    var available:Bool{TranscriptEngine.available && directory != nil && storageError==nil}
+    var busy:Bool{activeID != nil || finalizing>0}
+    var selectedRecords:[StreamTranscriptRecord]{
+        records.values.filter{record in
+            separateChannels ? (record.recognition_mode=="separate_stereo" || record.recognition_mode=="mono") :
+                (record.recognition_mode==nil || record.recognition_mode=="mixed")
+        }
+    }
+    func configure(root:URL){
+        let dir=root.appendingPathComponent(".transcripts/dlsite",isDirectory:true)
+        do{
+            try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+            try IndependentLibrary.checkInside(dir,root:root)
+            directory=dir
+            if let data=try? Data(contentsOf:dir.appendingPathComponent("channel-mode.json")),
+               let value=try? JSONDecoder().decode(Bool.self,from:data){separateChannels=value}
+            let entries=try FileManager.default.contentsOfDirectory(at:dir,includingPropertiesForKeys:nil)
+            for url in entries where url.pathExtension=="json" {
+                if let data=try? Data(contentsOf:url),let record=try? JSONDecoder().decode(StreamTranscriptRecord.self,from:data),
+                   record.id==url.deletingPathExtension().lastPathComponent,
+                   record.id.range(of:#"^[0-9a-f]{64}$"#,options:.regularExpression) != nil{
+                    records[record.id]=record
+                }
+            }
+        }catch{storageError="DLsite文字起こしの保存先を開けません。"}
+    }
+    func setAutomatic(_ enabled:Bool){
+        automatic=enabled;UserDefaults.standard.set(enabled,forKey:"loop.transcription.dlsite.auto")
+        if !enabled{finish(natural:false,duration:0)}
+    }
+    func setSeparateChannels(_ value:Bool){
+        guard !busy else{return}
+        separateChannels=value;UserDefaults.standard.set(value,forKey:"loop.transcription.dlsite.separate")
+        if let directory{
+            do{try JSONEncoder().encode(value).write(to:directory.appendingPathComponent("channel-mode.json"),options:.atomic)}
+            catch{storageError="DLsiteの認識方式を保存できません。"}
+        }
+    }
+    func prepare(item:AVPlayerItem,target:StreamTranscriptTarget)async{
+        guard automatic,available,records[target.id]?.complete != true else{return}
+        finish(natural:false,duration:0)
+        let token=UUID();generation=token;activeID=target.id;status="文字起こしの準備中"
+        #if compiler(>=6.2) && canImport(Speech)
+        if #available(iOS 26.0, *){
+            do{
+                guard try await item.asset.load(.hasProtectedContent)==false else{throw ImportError("保護された音声は文字起こしできません。")}
+                let tracks=try await item.asset.loadTracks(withMediaType:.audio)
+                guard let track=tracks.first else{throw ImportError("再生音声トラックを確認できません。")}
+                var channels:Int?=nil
+                if target.separateChannels{
+                    let descriptions=try await track.load(.formatDescriptions)
+                    let found=Set<Int>(descriptions.compactMap{description in
+                        CMAudioFormatDescriptionGetStreamBasicDescription(description).map{Int($0.pointee.mChannelsPerFrame)}
+                    })
+                    guard found.count==1,let count=found.first,(count==1 || count==2) else{
+                        throw ImportError("左右個別認識に必要なチャンネル情報を確認できません。通常認識をお試しください。")
+                    }
+                    channels=count
+                }
+                let primary=try await StreamSpeechEngine.prepare()
+                let secondary:(SpeechTranscriber,AVAudioFormat)?
+                if channels==2{secondary=try await StreamSpeechEngine.prepare()}else{secondary=nil}
+                guard generation==token,automatic,!Task.isCancelled else{return}
+                let feed=StreamPCMFeed()
+                try StreamSpeechEngine.installTap(item:item,track:track,feed:feed)
+                capture=feed;activeTarget=target
+                let isStereo=channels==2
+                let sourceChannels=channels
+                status=isStereo ? "左右個別文字起こし中":"再生音声の文字起こし中"
+                worker=Task.detached(priority:.utility){[weak self] in
+                    let report:@Sendable (Double)->Void={time in
+                        Task{@MainActor [weak self] in
+                            guard let self,self.generation==token else{return}
+                            self.status=(isStereo ? "左右個別認識中 · ":"文字起こし中 · ")+durationText(time)
+                        }
+                    }
+                    if let secondary{return try await StreamSpeechEngine.analyzeStereo(feed:feed,left:primary,right:secondary,report:report)}
+                    return try await StreamSpeechEngine.analyze(feed:feed,transcriber:primary.0,format:primary.1,
+                        channelIndex:sourceChannels==1 ? 0:nil,channelLabel:sourceChannels==1 ? "mono":nil,
+                        expectedChannels:sourceChannels,report:report)
+                }
+                return
+            }catch{
+                if generation==token{activeID=nil;status="文字起こしできません。形式・認識モデル・端末の対応状況を確認してください。"}
+                return
+            }
+        }
+        #endif
+        activeID=nil;status="iOS 26対応ビルドが必要です。"
+    }
+    func finish(natural:Bool,duration:Double){
+        generation=UUID()
+        let previous=capture,task=worker,target=activeTarget
+        let wasPreparing=activeID != nil && task == nil
+        capture=nil;worker=nil;activeTarget=nil;activeID=nil
+        previous?.finish()
+        guard let task,let target else{
+            if wasPreparing{status="文字起こしの準備を中止しました"}
+            return
+        }
+        status="文字起こしを保存中";finalizing+=1
+        Task{@MainActor [weak self] in
+            guard let self else{return}
+            defer{self.finalizing=max(0,self.finalizing-1)}
+            do{
+                let output=try await task.value
+                let durationKnown=duration.isFinite && duration>0
+                let total=durationKnown ? duration:max(output.end,0)
+                let complete=natural && durationKnown && output.continuous && output.start<0.3 && output.end>=total-0.75
+                var rec=StreamTranscriptRecord(id:target.id,work_id:target.workID,work_title:target.workTitle,file_name:target.name,
+                    relative_path:target.path,revision:target.revision,duration_seconds:durationKnown ? total:nil,
+                    recognized_from_seconds:output.start,recognized_through_seconds:output.end,complete:complete,
+                    created_at:ISO8601DateFormatter().string(from:Date()),segments:output.segments)
+                rec.schema_version=2;rec.recognition_mode=output.mode;rec.source_channels=output.sourceChannels
+                // Preserve a complete record or a longer partial run on replay.
+                let old=self.records[rec.id]
+                if old?.complete != true && (complete || (old?.recognized_through_seconds ?? 0)-(old?.recognized_from_seconds ?? 0)<=output.end-output.start){
+                    guard let dir=self.directory else{throw ImportError("保存先がありません。")}
+                    let encoder=JSONEncoder();encoder.outputFormatting=[.prettyPrinted,.sortedKeys,.withoutEscapingSlashes]
+                    try encoder.encode(rec).write(to:dir.appendingPathComponent(rec.id+".json"),options:.atomic)
+                    self.records[rec.id]=rec
+                }
+                if self.activeID==nil{self.status=complete ? "文字起こし完了":"途中まで保存しました"}
+            }catch{
+                if self.activeID==nil{self.status="文字起こしを保存できませんでした。再生形式または音声認識の対応状況を確認してください。"}
+            }
+        }
+    }
+    func export(workID:String?=nil)throws->TranscriptExportBatch{
+        let files=selectedRecords.filter{workID==nil || $0.work_id==workID}.sorted{$0.relative_path<$1.relative_path}
+        guard !files.isEmpty else{throw ImportError("書き出せる文字起こし結果がありません。")}
+        let folder=FileManager.default.temporaryDirectory.appendingPathComponent("LOOP-DLsite-JSON-"+UUID().uuidString,isDirectory:true)
+        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+        var urls=[URL]()
+        let encoder=JSONEncoder();encoder.outputFormatting=[.prettyPrinted,.sortedKeys,.withoutEscapingSlashes]
+        do{
+            for record in files{
+                var name=""
+                for c in record.file_name{
+                    if (name+String(c)).utf8.count>120{break}
+                    if c != "/" && c != "\\" && c != "\0"{name.append(c)}
+                }
+                let mode=record.recognition_mode=="separate_stereo" ? "-stereo":(record.recognition_mode=="mono" ? "-mono":"")
+                let url=folder.appendingPathComponent(record.work_id+"-"+name+mode+"-"+String(record.id.prefix(12))+".json")
+                try encoder.encode(record).write(to:url,options:.atomic);urls.append(url)
+            }
+            return TranscriptExportBatch(folder:folder,files:urls)
+        }catch{try? FileManager.default.removeItem(at:folder);throw error}
     }
 }
